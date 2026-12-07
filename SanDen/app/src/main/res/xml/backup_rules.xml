@@ -29,6 +29,10 @@
         <exclude
             domain="database"
             path="sanden_vault.db" />
+        <!-- SECURITY FIX (A-L1): pairing key / config must not be copied to another phone -->
+        <exclude
+            domain="sharedpref"
+            path="sanden_prefs.xml" />
     </device-transfer>
 
 </data-extraction-rules>

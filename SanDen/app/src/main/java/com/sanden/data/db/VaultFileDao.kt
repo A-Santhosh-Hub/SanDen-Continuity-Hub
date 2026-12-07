@@ -58,6 +58,18 @@ interface VaultFileDao {
     @Query("SELECT * FROM vault_files")
     suspend fun getAll(): List<VaultFileEntity>
 
+    /** PERF FIX (A-P3): aggregate instead of loading every row for /api/info. */
+    @Query("SELECT COUNT(*) AS count, COALESCE(SUM(size), 0) AS totalSize FROM vault_files WHERE isDirectory = 0")
+    suspend fun getVaultStats(): VaultStats
+
+    /** PERF FIX (A-M3): small batches for the background hashing job. */
+    @Query("SELECT * FROM vault_files WHERE isDirectory = 0 AND sha256 = '' LIMIT :limit")
+    suspend fun getUnhashedFiles(limit: Int): List<VaultFileEntity>
+
+    /** PERF FIX (A-P7): rows under a folder without loading the whole table. */
+    @Query("SELECT * FROM vault_files WHERE path = :path OR path LIKE :prefixPattern ESCAPE '\\'")
+    suspend fun getByPathOrUnder(path: String, prefixPattern: String): List<VaultFileEntity>
+
     // ── Inserts ─────────────────────────────────────────────────────────
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

@@ -243,8 +243,47 @@ function fmtSize(b) {
   return (b / Math.pow(1024, i)).toFixed(1) + ' ' + u[i];
 }
 
+// SECURITY HARDENING: quotes are escaped too (values end up inside attributes).
 function escapeHtml(s) {
-  return (s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return String(s == null ? '' : s)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+// SECURITY FIX (A-C1): the phone now requires the pairing key. The key is exchanged once for a
+// short-lived session token (kept only for this browser tab).
+let sessionToken = sessionStorage.getItem('sanden_token') || '';
+
+async function login(force) {
+  if (sessionToken && !force) return true;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const key = prompt('Enter the SanDen pairing key (Settings → Security on the phone):');
+    if (key === null) return false;
+    const res = await fetch('/api/auth/session', { method: 'POST', headers: { 'X-SanDen-Key': key } });
+    if (res.ok) {
+      const data = await res.json();
+      sessionToken = data.token || '';
+      sessionStorage.setItem('sanden_token', sessionToken);
+      return true;
+    }
+    alert('Wrong pairing key.');
+  }
+  return false;
+}
+
+async function api(path, options = {}) {
+  if (!(await login(false))) throw new Error('not authenticated');
+  const opts = Object.assign({}, options);
+  opts.headers = Object.assign({}, options.headers || {}, { 'X-SanDen-Token': sessionToken });
+  let res = await fetch(path, opts);
+  if (res.status === 401) {
+    sessionToken = '';
+    sessionStorage.removeItem('sanden_token');
+    if (!(await login(true))) throw new Error('not authenticated');
+    opts.headers['X-SanDen-Token'] = sessionToken;
+    res = await fetch(path, opts);
+  }
+  return res;
 }
 
 function renderMessages(list) {
@@ -283,13 +322,13 @@ async function copyText(t) {
 }
 
 async function loadMessages() {
-  const res = await fetch('/api/messages');
+  const res = await api('/api/messages');
   const data = await res.json();
   renderMessages(data);
 }
 
 async function loadVaultFiles() {
-  const res = await fetch('/api/vault/files');
+  const res = await api('/api/vault/files');
   const files = await res.json();
   vaultListEl.innerHTML = files.length ? '' : '<div style="color:var(--muted);text-align:center;padding:24px;">No files in vault yet.</div>';
   for (const f of files) {
@@ -301,7 +340,7 @@ async function loadVaultFiles() {
         <div class="vault-item-name">${escapeHtml(f.name)}</div>
         <div class="vault-item-sub">${escapeHtml(f.category)} • ${fmtSize(f.size)}</div>
       </div>
-      <a class="btn" style="text-decoration:none;" href="/api/vault/download?id=${encodeURIComponent(String(f.id))}" download>⬇ Save</a>
+      <a class="btn" style="text-decoration:none;" href="/api/vault/download?id=${encodeURIComponent(String(f.id))}&token=${encodeURIComponent(sessionToken)}" download>⬇ Save</a>
     `;
     vaultListEl.appendChild(row);
   }
@@ -311,7 +350,7 @@ async function sendText(type = 'TEXT', overrideText = null) {
   const text = overrideText !== null ? overrideText : msgInput.value.trim();
   if (!text) return;
   if (overrideText === null) msgInput.value = '';
-  await fetch('/api/messages', {
+  await api('/api/messages', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ sender: 'LAPTOP', type, textContent: text })
@@ -333,7 +372,7 @@ async function uploadFiles(fileList) {
   for (let i = 0; i < fileList.length; i++) {
     const f = fileList[i];
     uploadStatus.textContent = `Sending ${f.name} (${i+1}/${fileList.length})...`;
-    await fetch('/api/upload', {
+    await api('/api/upload', {
       method: 'POST',
       headers: { 'X-File-Name': encodeURIComponent(f.name) },
       body: f
@@ -361,9 +400,9 @@ dropZone.addEventListener('drop', (e) => {
 
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-  const ws = new WebSocket(proto + location.host + '/ws');
+  const ws = new WebSocket(proto + location.host + '/ws?token=' + encodeURIComponent(sessionToken));
   ws.onopen = () => { wsDot.classList.remove('offline'); wsStatus.textContent = 'Connected to Phone'; };
-  ws.onclose = () => { wsDot.classList.add('offline'); wsStatus.textContent = 'Reconnecting...'; setTimeout(connectWs, 2000); };
+  ws.onclose = () => { wsDot.classList.add('offline'); wsStatus.textContent = 'Reconnecting...'; setTimeout(connectWs, 3000); };
   ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
@@ -376,9 +415,12 @@ function connectWs() {
   };
 }
 
-loadMessages();
-loadVaultFiles();
-connectWs();
+(async () => {
+  if (!(await login(false))) { wsStatus.textContent = 'Pairing key required'; return; }
+  try { await loadMessages(); } catch (e) {}
+  try { await loadVaultFiles(); } catch (e) {}
+  connectWs();
+})();
 </script>
 </body>
 </html>

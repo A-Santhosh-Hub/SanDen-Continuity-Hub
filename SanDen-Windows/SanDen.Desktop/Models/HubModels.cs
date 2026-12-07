@@ -36,6 +36,7 @@ public sealed class PeerDevice : ObservableObject
     private long _storageTotalBytes;
     private long _storageFreeBytes;
     private DateTime _lastSeen = DateTime.UtcNow;
+    private int _consecutiveFailures;
 
     public string Id { get => _id; set => SetField(ref _id, value); }
     public string Name { get => _name; set => SetField(ref _name, value); }
@@ -50,6 +51,8 @@ public sealed class PeerDevice : ObservableObject
     public long StorageTotalBytes { get => _storageTotalBytes; set => SetField(ref _storageTotalBytes, value); }
     public long StorageFreeBytes { get => _storageFreeBytes; set => SetField(ref _storageFreeBytes, value); }
     public DateTime LastSeen { get => _lastSeen; set => SetField(ref _lastSeen, value); }
+    [JsonIgnore]
+    public int ConsecutiveFailures { get => _consecutiveFailures; set => SetField(ref _consecutiveFailures, value); }
 
     public string EndpointDisplay => string.IsNullOrWhiteSpace(Ip)
         ? Url.Replace("http://", "").Replace("https://", "")
@@ -85,6 +88,7 @@ public sealed class SyncMessageViewModel : ObservableObject
     public bool IsOutgoing =>
         Sender.Equals("LAPTOP", StringComparison.OrdinalIgnoreCase) ||
         Sender.Equals("PC", StringComparison.OrdinalIgnoreCase) ||
+        Sender.Equals("SELF", StringComparison.OrdinalIgnoreCase) ||
         Sender.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase);
 
     public bool IsIncoming => !IsOutgoing;
@@ -95,7 +99,7 @@ public sealed class SyncMessageViewModel : ObservableObject
     public bool IsMediaFile => IsImageFile || IsVideoFile;
     public bool IsNonMediaFile => IsFile && !IsMediaFile;
 
-    public string SenderDisplay => IsOutgoing ? "LAPTOP (You)" : Sender;
+    public string SenderDisplay => IsOutgoing ? $"{Environment.MachineName} (You)" : Sender;
 
     public string TimeDisplay
     {
@@ -289,6 +293,81 @@ public sealed class BranchItem : ObservableObject
     private bool _isSelected;
     public string Name { get; set; } = "main";
     public bool IsSelected { get => _isSelected; set => SetField(ref _isSelected, value); }
+}
+
+public sealed class ChatContactItem : ObservableObject
+{
+    private bool _isSelected;
+    private bool _isOnline;
+    private int _unreadCount;
+    private string _lastPreview = "";
+    private string _endpoint = "";
+
+    public string Id { get; set; } = ""; // "" = All Group, else PeerDevice.Id
+    public string Name { get; set; } = "All Group";
+    public string DeviceType { get; set; } = "GROUP"; // GROUP, PC, ANDROID
+    public string Url { get; set; } = "";
+
+    public bool IsSelected { get => _isSelected; set => SetField(ref _isSelected, value); }
+    public bool IsOnline
+    {
+        get => _isOnline;
+        set
+        {
+            if (SetField(ref _isOnline, value)) OnPropertyChanged(nameof(StatusDotColor));
+        }
+    }
+    public int UnreadCount
+    {
+        get => _unreadCount;
+        set
+        {
+            if (SetField(ref _unreadCount, value))
+            {
+                OnPropertyChanged(nameof(HasUnread));
+                OnPropertyChanged(nameof(UnreadText));
+            }
+        }
+    }
+    public bool HasUnread => _unreadCount > 0;
+    public string UnreadText => _unreadCount > 99 ? "99+" : _unreadCount.ToString();
+    public string LastPreview { get => _lastPreview; set => SetField(ref _lastPreview, value); }
+    public string Endpoint { get => _endpoint; set => SetField(ref _endpoint, value); }
+
+    public string TypeBadge => DeviceType.Equals("GROUP", StringComparison.OrdinalIgnoreCase)
+        ? "ALL"
+        : ((DeviceType.Equals("PC", StringComparison.OrdinalIgnoreCase) || DeviceType.Equals("WINDOWS", StringComparison.OrdinalIgnoreCase)) ? "PC" : "MOB");
+
+    public string StatusDotColor => DeviceType.Equals("GROUP", StringComparison.OrdinalIgnoreCase)
+        ? "#60A5FA"
+        : (IsOnline ? "#22C55E" : "#64748B");
+}
+
+/// <summary>
+/// A file/image/video staged in the composer preview tray (WhatsApp-style Ctrl+V preview) before the user presses Send.
+/// </summary>
+public sealed class PendingAttachment : ObservableObject
+{
+    private ImageSource? _thumbnail;
+
+    public string Path { get; init; } = "";
+    public string Name { get; init; } = "";
+    public long SizeBytes { get; init; }
+    public bool IsTemp { get; init; }
+
+    public bool IsImage => FileFormatHelper.IsImage(Name, "");
+    public bool IsVideo => FileFormatHelper.IsVideo(Name, "");
+    public bool IsMedia => IsImage || IsVideo;
+    public string SizeDisplay => FileFormatHelper.FormatSize(SizeBytes);
+    public string KindBadge => IsVideo ? "VIDEO" : (IsImage ? "IMAGE" : FileFormatHelper.GetExtensionBadge(Name));
+
+    public ImageSource? Thumbnail
+    {
+        get => _thumbnail;
+        set { if (SetField(ref _thumbnail, value)) OnPropertyChanged(nameof(HasThumbnail)); }
+    }
+
+    public bool HasThumbnail => _thumbnail != null;
 }
 
 public static class FileFormatHelper

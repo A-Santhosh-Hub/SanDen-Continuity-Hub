@@ -1,5 +1,5 @@
 # Copy this file to SanDen/local.properties (never commit local.properties)
-sdk.dir=C\:\\Users\\YOUR_NAME\\AppData\\Local\\Android\\Sdk
+sdk.dir=C\:\\Users\\<you>\\AppData\\Local\\Android\\Sdk
 
 # Optional: Release APK signing (leave unset for unsigned/debug builds)
 # sanden.release.storeFile=sanden-release.jks

@@ -79,27 +79,47 @@ class PrivateImportStorage @Inject constructor(
         progressCallback: (Float) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
-            val destDir = resolveDestDir(internalVault, destFolder).also { it.mkdirs() }
-            val fileName = resolveFileNameFromUri(sourceUri)
-                ?: "imported_${System.currentTimeMillis()}"
+            // SECURITY FIX (A-C3): destination must stay inside the vault and the
+            // sender-controlled DISPLAY_NAME is reduced to one safe file name.
+            val destDir = SafeFileOperations.resolveDestDirInside(internalVault, destFolder).also { it.mkdirs() }
+            val fileName = SafeFileOperations.sanitizeFileName(
+                resolveFileNameFromUri(sourceUri),
+                fallback = "imported_${System.currentTimeMillis()}"
+            )
             val knownSize = resolveFileSizeFromUri(sourceUri)
             if (knownSize > 0) {
                 SafeFileOperations.ensureSufficientSpace(destDir, knownSize)
                     .onFailure { return@withContext Result.failure(it) }
             }
 
-            var destFile = File(destDir, fileName)
-            destFile = SafeFileOperations.resolveNameCollision(destFile)
+            val destFile = SafeFileOperations.resolveNameCollision(File(destDir, fileName))
+            if (!SafeFileOperations.isInsideDirectory(destFile, internalVault)) {
+                return@withContext Result.failure(SecurityException("Refusing to write outside the vault"))
+            }
 
             val inputStream = context.contentResolver.openInputStream(sourceUri)
                 ?: return@withContext Result.failure(
                     IllegalStateException("Cannot open URI: $sourceUri")
                 )
 
-            inputStream.use { input ->
-                destFile.outputStream().buffered().use { output ->
-                    SafeFileOperations.streamCopy(input, output, knownSize, BUFFER_SIZE, progressCallback)
+            // FIX (A-B4): copy into a temporary ".part" file and only rename it into place
+            // when the copy finished; a failed/cancelled import leaves no corrupt file behind.
+            val partFile = File(destDir, ".${destFile.name}.${System.nanoTime()}.part")
+            try {
+                inputStream.use { input ->
+                    partFile.outputStream().buffered().use { output ->
+                        val copied = SafeFileOperations.streamCopy(input, output, knownSize, BUFFER_SIZE, progressCallback)
+                        if (knownSize > 0 && copied != knownSize) {
+                            throw java.io.IOException("Incomplete copy: $copied of $knownSize bytes")
+                        }
+                    }
                 }
+                if (!partFile.renameTo(destFile)) {
+                    throw java.io.IOException("Could not finalise imported file")
+                }
+            } catch (e: Exception) {
+                partFile.delete()
+                throw e
             }
 
             progressCallback(1f)
@@ -123,7 +143,7 @@ class PrivateImportStorage @Inject constructor(
                 )
             }
 
-            val destDir = File(internalVault, destFolder).also { it.mkdirs() }
+            val destDir = SafeFileOperations.resolveDestDirInside(internalVault, destFolder).also { it.mkdirs() }
             var destFile = File(destDir, sourceFile.name)
             destFile = SafeFileOperations.resolveNameCollision(destFile)
 
@@ -231,7 +251,12 @@ class PrivateImportStorage @Inject constructor(
                 )
             }
 
-            var dest = File(source.parentFile, newName)
+            // SECURITY FIX (A-C3): "../x" or "a/b" can no longer move the file elsewhere.
+            val safeName = SafeFileOperations.sanitizeFileName(newName, fallback = "")
+            if (safeName.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Invalid name"))
+            }
+            var dest = File(source.parentFile, safeName)
             dest = SafeFileOperations.resolveNameCollision(dest)
 
             if (source.renameTo(dest)) {
@@ -250,7 +275,15 @@ class PrivateImportStorage @Inject constructor(
         name: String
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
-            val folder = File(parentPath, name)
+            // SECURITY FIX (A-C3): one safe segment, created inside the vault only.
+            val safeName = SafeFileOperations.sanitizeFileName(name, fallback = "")
+            if (safeName.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Invalid folder name"))
+            }
+            val folder = File(parentPath, safeName)
+            if (!SafeFileOperations.isInsideDirectory(folder, internalVault)) {
+                return@withContext Result.failure(SecurityException("Folder must be inside the vault"))
+            }
             if (folder.exists()) {
                 return@withContext Result.success(folder.absolutePath)
             }
@@ -380,12 +413,6 @@ class PrivateImportStorage @Inject constructor(
         if (sourceDir.listFiles()?.isEmpty() == true) {
             sourceDir.delete()
         }
-    }
-
-    private fun resolveDestDir(baseDir: File, destFolder: String): File {
-        if (destFolder.isBlank()) return baseDir
-        val candidate = File(destFolder)
-        return if (candidate.isAbsolute) candidate else File(baseDir, destFolder)
     }
 
     private fun resolveFileSizeFromUri(uri: Uri): Long {

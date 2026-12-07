@@ -334,14 +334,69 @@
                                 <!-- 1) CHAT + PROJECTS + BRANCHES WORKSPACE VIEW (Default) -->
                                 <Grid x:Name="ChatWorkspaceView" Visibility="Visible">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="196" />
+                                        <ColumnDefinition Width="222" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
 
-                                    <!-- Inner Projects & Branches Column -->
-                                    <Border Grid.Column="0" Background="#0C0F17" BorderBrush="#18FFFFFF" BorderThickness="0,0,1,0" Padding="12,14">
+                                    <!-- Inner Contacts (Chats), Projects & Branches Column -->
+                                    <Border Grid.Column="0" Background="#0C0F17" BorderBrush="#18FFFFFF" BorderThickness="0,0,1,0" Padding="10,12">
                                         <ScrollViewer VerticalScrollBarVisibility="Auto">
                                             <StackPanel>
+                                                <!-- WhatsApp-style Contacts & Devices List -->
+                                                <Grid Margin="2,0,2,8">
+                                                    <TextBlock Text="Chats &amp; Contacts" FontSize="13" FontWeight="SemiBold" Foreground="#F1F5F9" VerticalAlignment="Center" />
+                                                    <Border Background="#1B2233" BorderBrush="#26FFFFFF" BorderThickness="1" CornerRadius="9" Padding="7,1.5" HorizontalAlignment="Right">
+                                                        <TextBlock x:Name="ContactsCountLabel" Text="1" FontSize="10.5" FontWeight="SemiBold" Foreground="#94A3B8" />
+                                                    </Border>
+                                                </Grid>
+
+                                                <ItemsControl x:Name="ChatContactsListControl" Margin="0,0,0,12">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate DataType="{x:Type models:ChatContactItem}">
+                                                            <Button Tag="{Binding Id}" Click="ChatContactItem_Click" Background="Transparent" BorderThickness="0" Cursor="Hand" Margin="0,0,0,4">
+                                                                <Button.Template>
+                                                                    <ControlTemplate TargetType="Button">
+                                                                        <Border x:Name="ContactBd" CornerRadius="9" Padding="9,7" Background="Transparent" BorderThickness="1" BorderBrush="Transparent">
+                                                                            <Grid>
+                                                                                <Grid.ColumnDefinitions>
+                                                                                    <ColumnDefinition Width="Auto" />
+                                                                                    <ColumnDefinition Width="*" />
+                                                                                    <ColumnDefinition Width="Auto" />
+                                                                                </Grid.ColumnDefinitions>
+                                                                                <Border Width="28" Height="28" CornerRadius="14" Background="#171C2B" BorderBrush="#24FFFFFF" BorderThickness="1" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                                                    <Grid>
+                                                                                        <TextBlock Text="{Binding TypeBadge}" FontSize="8.5" FontWeight="Bold" Foreground="#CBD5E1" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                                        <Ellipse Width="7" Height="7" Fill="{Binding StatusDotColor}" Stroke="#0C0F17" StrokeThickness="1.2" HorizontalAlignment="Right" VerticalAlignment="Bottom" />
+                                                                                    </Grid>
+                                                                                </Border>
+                                                                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                                                    <TextBlock x:Name="ContactTitle" Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" Foreground="#E2E8F0" TextTrimming="CharacterEllipsis" />
+                                                                                    <TextBlock Text="{Binding LastPreview}" FontSize="10" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" Margin="0,1,0,0" />
+                                                                                </StackPanel>
+                                                                                <Border Grid.Column="2" Visibility="{Binding HasUnread, Converter={StaticResource BoolToVis}}" Background="#EF4444" CornerRadius="9" MinWidth="17" Height="17" Padding="4,0" VerticalAlignment="Center" Margin="4,0,0,0">
+                                                                                    <TextBlock Text="{Binding UnreadText}" FontSize="9.5" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                                </Border>
+                                                                            </Grid>
+                                                                        </Border>
+                                                                        <ControlTemplate.Triggers>
+                                                                            <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                                                <Setter TargetName="ContactBd" Property="Background" Value="#3B131A" />
+                                                                                <Setter TargetName="ContactBd" Property="BorderBrush" Value="#88EF4444" />
+                                                                                <Setter TargetName="ContactTitle" Property="Foreground" Value="#FFFFFF" />
+                                                                            </DataTrigger>
+                                                                            <Trigger Property="IsMouseOver" Value="True">
+                                                                                <Setter TargetName="ContactBd" Property="Background" Value="#1E2334" />
+                                                                            </Trigger>
+                                                                        </ControlTemplate.Triggers>
+                                                                    </ControlTemplate>
+                                                                </Button.Template>
+                                                            </Button>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+
+                                                <Border Height="1" Background="#16FFFFFF" Margin="2,0,2,12" />
+
                                                 <!-- Projects Header -->
                                                 <Grid Margin="2,0,2,8">
                                                     <TextBlock Text="Projects" FontSize="13" FontWeight="SemiBold" Foreground="#F1F5F9" VerticalAlignment="Center" />
@@ -542,8 +597,12 @@
                                         <StackPanel Grid.Row="1">
                                             <Border x:Name="PrivateScopeBanner" Visibility="Collapsed" Background="#271016" BorderBrush="#55EF4444" BorderThickness="0,0,0,1" Padding="16,6">
                                                 <Grid>
-                                                    <TextBlock x:Name="PrivateScopeBannerText" Text="🔒 Private 1-on-1 with Phone • Hidden from All Group &amp; other phones" FontSize="11.5" FontWeight="SemiBold" Foreground="#FCA5A5" VerticalAlignment="Center" />
-                                                    <Button Style="{StaticResource GhostButtonStyle}" HorizontalAlignment="Right" Padding="8,2" Click="ScopeGroupBtn_Click">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Grid.Column="0" x:Name="PrivateScopeBannerText" Text="🔒 Private 1-on-1 • Isolated Thread" FontSize="11.5" FontWeight="SemiBold" Foreground="#FCA5A5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,12,0" />
+                                                    <Button Grid.Column="1" Style="{StaticResource GhostButtonStyle}" HorizontalAlignment="Right" Padding="8,2" Click="ScopeGroupBtn_Click">
                                                         <TextBlock Text="All Group" FontSize="11" FontWeight="Bold" Foreground="#F87171" />
                                                     </Button>
                                                 </Grid>
@@ -776,7 +835,7 @@
                                                                 <!-- OUTGOING LAPTOP BUBBLE (SIGNATURE NEON RED GLOW) -->
                                                                 <StackPanel Visibility="{Binding IsOutgoing, Converter={StaticResource BoolToVis}}" HorizontalAlignment="Right" MaxWidth="540">
                                                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,4,5">
-                                                                        <TextBlock Text="LAPTOP (You)" FontSize="11.5" FontWeight="SemiBold" Foreground="#CBD5E1" />
+                                                                        <TextBlock Text="{Binding SenderDisplay}" FontSize="11.5" FontWeight="SemiBold" Foreground="#CBD5E1" />
                                                                         <TextBlock Text="{Binding TimeDisplay}" FontSize="11" Foreground="#94A3B8" Margin="8,0,6,0" />
                                                                         <TextBlock Text="✓✓" FontSize="11" FontWeight="Bold" Foreground="#EF4444" />
                                                                     </StackPanel>
@@ -960,15 +1019,93 @@
                                             </StackPanel>
                                         </ScrollViewer>
 
-                                        <!-- Pending Large Snippet / Attachment Chip -->
-                                        <Border x:Name="LargePasteBanner" Grid.Row="3" Visibility="Collapsed" Background="#2B141A" BorderBrush="#88EF4444" BorderThickness="1" CornerRadius="10" Margin="16,4,16,2" Padding="12,6">
-                                            <Grid>
-                                                <TextBlock x:Name="LargePasteLabel" Text="Large code snippet staged — press Enter or Send" FontSize="12" FontWeight="SemiBold" Foreground="#FCA5A5" VerticalAlignment="Center" />
-                                                <Button Style="{StaticResource GhostButtonStyle}" Width="22" Height="22" HorizontalAlignment="Right" Click="ClearLargePaste_Click">
-                                                    <TextBlock Text="✕" FontSize="11" Foreground="#FCA5A5" />
-                                                </Button>
-                                            </Grid>
-                                        </Border>
+                                        <!-- Inline Live Upload/Download Progress + Staged Large Snippet -->
+                                        <StackPanel Grid.Row="3">
+                                            <Border x:Name="ChatLiveTransferBanner" Visibility="Collapsed" Background="#161C2C" BorderBrush="#443B82F6" BorderThickness="1" CornerRadius="10" Margin="16,4,16,2" Padding="12,7">
+                                                <StackPanel>
+                                                    <Grid>
+                                                        <TextBlock x:Name="ChatLiveTransferText" Text="Uploading file…" FontSize="11.5" FontWeight="SemiBold" Foreground="#E2E8F0" TextTrimming="CharacterEllipsis" Margin="0,0,50,0" />
+                                                        <TextBlock x:Name="ChatLiveTransferPctText" Text="0%" FontSize="11" FontWeight="Bold" Foreground="#60A5FA" HorizontalAlignment="Right" />
+                                                    </Grid>
+                                                    <ProgressBar x:Name="ChatLiveTransferBar" Minimum="0" Maximum="1" Value="0" Height="4" Margin="0,5,0,0" Background="#252E42" Foreground="#3B82F6" BorderThickness="0" />
+                                                </StackPanel>
+                                            </Border>
+
+                                            <!-- WhatsApp-style Ctrl+V / drop / attach preview tray (images, videos, zip, any file) -->
+                                            <Border x:Name="AttachmentPreviewPanel" Visibility="Collapsed" Background="#121724" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="14" Margin="16,6,16,4" Padding="12,10">
+                                                <StackPanel>
+                                                    <Grid Margin="0,0,0,8">
+                                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                            <TextBlock x:Name="AttachmentPreviewTitle" Text="Preview" FontSize="12.5" FontWeight="SemiBold" Foreground="#F1F5F9" />
+                                                            <TextBlock x:Name="AttachmentPreviewHint" Text="  •  type an optional caption below, press Enter to send, Esc to cancel" FontSize="11" Foreground="#94A3B8" />
+                                                        </StackPanel>
+                                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                                            <Button Click="AttachmentAddMore_Click" Style="{StaticResource GhostButtonStyle}" Padding="8,2" ToolTip="Add more files">
+                                                                <TextBlock Text="+ Add" FontSize="11" FontWeight="Bold" Foreground="#60A5FA" />
+                                                            </Button>
+                                                            <Button Click="AttachmentCancel_Click" Style="{StaticResource GhostButtonStyle}" Padding="8,2" ToolTip="Discard all (Esc)">
+                                                                <TextBlock Text="✕ Cancel" FontSize="11" FontWeight="Bold" Foreground="#F87171" />
+                                                            </Button>
+                                                            <Button Click="AttachmentSend_Click" Cursor="Hand" Margin="6,0,0,0" ToolTip="Send (Enter)">
+                                                                <Button.Template>
+                                                                    <ControlTemplate TargetType="Button">
+                                                                        <Border Background="#DC2626" CornerRadius="12" Padding="14,4">
+                                                                            <TextBlock Text="Send ➤" FontSize="11.5" FontWeight="Bold" Foreground="White" />
+                                                                        </Border>
+                                                                    </ControlTemplate>
+                                                                </Button.Template>
+                                                            </Button>
+                                                        </StackPanel>
+                                                    </Grid>
+                                                    <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                                        <ItemsControl x:Name="AttachmentPreviewList">
+                                                            <ItemsControl.ItemsPanel>
+                                                                <ItemsPanelTemplate>
+                                                                    <StackPanel Orientation="Horizontal" />
+                                                                </ItemsPanelTemplate>
+                                                            </ItemsControl.ItemsPanel>
+                                                            <ItemsControl.ItemTemplate>
+                                                                <DataTemplate DataType="{x:Type models:PendingAttachment}">
+                                                                    <Border Width="132" Margin="0,0,10,0" Background="#181D2B" BorderBrush="#26FFFFFF" BorderThickness="1" CornerRadius="10" ClipToBounds="True">
+                                                                        <StackPanel>
+                                                                            <Grid Height="92" Background="#10131D">
+                                                                                <TextBlock Text="{Binding KindBadge}" FontSize="13" FontWeight="Bold" Foreground="#64748B" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                                <Image Source="{Binding Thumbnail}" Stretch="UniformToFill" Visibility="{Binding HasThumbnail, Converter={StaticResource BoolToVis}}" />
+                                                                                <Border Visibility="{Binding IsVideo, Converter={StaticResource BoolToVis}}" Width="30" Height="30" CornerRadius="15" Background="#AA000000" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                                                    <TextBlock Text="▶" FontSize="13" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="2,0,0,0" />
+                                                                                </Border>
+                                                                                <Button Tag="{Binding}" Click="AttachmentRemove_Click" Width="22" Height="22" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,4,4,0" Cursor="Hand" ToolTip="Remove">
+                                                                                    <Button.Template>
+                                                                                        <ControlTemplate TargetType="Button">
+                                                                                            <Border Background="#CC0B0E16" CornerRadius="11">
+                                                                                                <TextBlock Text="✕" FontSize="10" Foreground="#F8FAFC" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                                            </Border>
+                                                                                        </ControlTemplate>
+                                                                                    </Button.Template>
+                                                                                </Button>
+                                                                            </Grid>
+                                                                            <StackPanel Margin="8,6,8,7">
+                                                                                <TextBlock Text="{Binding Name}" FontSize="11" FontWeight="SemiBold" Foreground="#E2E8F0" TextTrimming="CharacterEllipsis" />
+                                                                                <TextBlock Text="{Binding SizeDisplay}" FontSize="10" Foreground="#94A3B8" />
+                                                                            </StackPanel>
+                                                                        </StackPanel>
+                                                                    </Border>
+                                                                </DataTemplate>
+                                                            </ItemsControl.ItemTemplate>
+                                                        </ItemsControl>
+                                                    </ScrollViewer>
+                                                </StackPanel>
+                                            </Border>
+
+                                            <Border x:Name="LargePasteBanner" Visibility="Collapsed" Background="#2B141A" BorderBrush="#88EF4444" BorderThickness="1" CornerRadius="10" Margin="16,4,16,2" Padding="12,6">
+                                                <Grid>
+                                                    <TextBlock x:Name="LargePasteLabel" Text="Large code snippet staged — press Enter or Send" FontSize="12" FontWeight="SemiBold" Foreground="#FCA5A5" VerticalAlignment="Center" />
+                                                    <Button Style="{StaticResource GhostButtonStyle}" Width="22" Height="22" HorizontalAlignment="Right" Click="ClearLargePaste_Click">
+                                                        <TextBlock Text="✕" FontSize="11" Foreground="#FCA5A5" />
+                                                    </Button>
+                                                </Grid>
+                                            </Border>
+                                        </StackPanel>
 
                                         <!-- Bottom Composer Bar -->
                                         <Border Grid.Row="4" BorderBrush="#14FFFFFF" BorderThickness="0,1,0,0" Padding="14,10">
@@ -1210,6 +1347,71 @@
                                         <StackPanel>
                                             <TextBlock Text="Devices &amp; Network Mesh" FontSize="18" FontWeight="Bold" Foreground="#FFFFFF" />
                                             <TextBlock Text="Auto-discovers SanDen Android devices on Wi-Fi/Hotspot (UDP 54322 + Subnet Probe) or USB ADB Bridge" FontSize="12" Foreground="#94A3B8" Margin="0,3,0,16" />
+
+                                            <!-- Pairing key (security fix: authentication is mandatory) -->
+                                            <Border Background="#161A26" BorderBrush="#55EF4444" BorderThickness="1" CornerRadius="14" Padding="16" Margin="0,0,0,14">
+                                                <StackPanel>
+                                                    <TextBlock Text="Pairing key" FontSize="13.5" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,0,0,4" />
+                                                    <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#94A3B8" Margin="0,0,0,10"
+                                                               Text="Only devices with the same pairing key can connect. On the phone open Settings → Pairing key, then paste that key here and press Save. Keep it secret." />
+                                                    <TextBlock x:Name="PairingKeyCurrentText" FontFamily="Consolas" FontSize="14" Foreground="#FCA5A5" Margin="0,0,0,10" Text="" />
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <Border Background="#0E111A" BorderBrush="#28FFFFFF" BorderThickness="1" CornerRadius="10" Padding="12,8" Margin="0,0,10,0">
+                                                            <TextBox x:Name="PairingKeyTextBox" Background="Transparent" BorderThickness="0" Foreground="#F8FAFC" CaretBrush="#EF4444" FontFamily="Consolas" FontSize="13" Text="" ToolTip="Paste the pairing key shown on your phone" />
+                                                        </Border>
+                                                        <Button Grid.Column="1" Click="SavePairingKeyBtn_Click" Cursor="Hand" Margin="0,0,8,0">
+                                                            <Button.Template>
+                                                                <ControlTemplate TargetType="Button">
+                                                                    <Border Background="#DC2626" CornerRadius="10" Padding="16,9">
+                                                                        <TextBlock Text="Save key" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                                                                    </Border>
+                                                                </ControlTemplate>
+                                                            </Button.Template>
+                                                        </Button>
+                                                        <Button Grid.Column="2" Click="CopyPairingKeyBtn_Click" Cursor="Hand">
+                                                            <Button.Template>
+                                                                <ControlTemplate TargetType="Button">
+                                                                    <Border Background="#1E2538" BorderBrush="#55EF4444" BorderThickness="1" CornerRadius="10" Padding="16,9">
+                                                                        <TextBlock Text="Copy current key" FontSize="12" FontWeight="SemiBold" Foreground="#FCA5A5" />
+                                                                    </Border>
+                                                                </ControlTemplate>
+                                                            </Button.Template>
+                                                        </Button>
+                                                    </Grid>
+                                                    <!-- QR-code pairing: the phone scans this (Settings → Security → Scan QR) -->
+                                                    <Button Click="TogglePairingQrBtn_Click" Cursor="Hand" HorizontalAlignment="Left" Margin="0,12,0,0">
+                                                        <Button.Template>
+                                                            <ControlTemplate TargetType="Button">
+                                                                <Border Background="#DC2626" CornerRadius="10" Padding="16,9">
+                                                                    <TextBlock x:Name="QrBtnLabel" Text="Show QR code for phone" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                                                                </Border>
+                                                            </ControlTemplate>
+                                                        </Button.Template>
+                                                    </Button>
+                                                    <StackPanel x:Name="PairingQrPanel" Visibility="Collapsed" Margin="0,12,0,0" HorizontalAlignment="Left">
+                                                        <Border Background="White" CornerRadius="12" Padding="12" HorizontalAlignment="Left">
+                                                            <Image x:Name="PairingQrImage" Width="220" Height="220" RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                                                        </Border>
+                                                        <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#94A3B8" Margin="0,8,0,0" MaxWidth="420"
+                                                                   Text="On the phone: open SanDen → Settings → Security → Scan QR, point it at this code and tap Pair. The code contains your secret key, so hide it when done." />
+                                                    </StackPanel>
+                                                </StackPanel>
+                                            </Border>
+
+                                            <!-- Background Sync, Windows Startup & Notification Options -->
+                                            <Border Background="#161A26" BorderBrush="#22FFFFFF" BorderThickness="1" CornerRadius="14" Padding="16" Margin="0,0,0,14">
+                                                <StackPanel>
+                                                    <TextBlock Text="Background Hub &amp; Notifications (WhatsApp-style)" FontSize="13.5" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,0,0,10" />
+                                                    <CheckBox x:Name="BackgroundTrayCheck" Content="Keep running in System Tray when closed (Wi-Fi Auto-Sync)" Foreground="#E2E8F0" FontSize="12.5" Margin="0,0,0,8" Click="BackgroundSettingCheck_Changed" />
+                                                    <CheckBox x:Name="AutoStartWindowsCheck" Content="Start automatically in background with Windows" Foreground="#E2E8F0" FontSize="12.5" Margin="0,0,0,8" Click="AutoStartSettingCheck_Changed" />
+                                                    <CheckBox x:Name="DesktopNotifCheck" Content="Show Windows notifications for incoming chats &amp; shared files" Foreground="#E2E8F0" FontSize="12.5" Click="DesktopNotifCheck_Changed" />
+                                                </StackPanel>
+                                            </Border>
 
                                             <!-- Manual IP + USB Bridge Card -->
                                             <Border Background="#161A26" BorderBrush="#22FFFFFF" BorderThickness="1" CornerRadius="14" Padding="16" Margin="0,0,0,16">

@@ -15,7 +15,9 @@ import com.sanden.domain.model.VaultFile
         Index(value = ["parentPath"]),
         Index(value = ["category"]),
         Index(value = ["name"]),
-        Index(value = ["path"], unique = true)
+        Index(value = ["path"], unique = true),
+        // PERF FIX (A-P6): dedup-by-hash lookups were full table scans.
+        Index(value = ["sha256"])
     ]
 )
 @TypeConverters(FileCategoryConverter::class)
@@ -70,6 +72,11 @@ class FileCategoryConverter {
 /**
  * Data class used by the DAO to return category aggregation results.
  */
+data class VaultStats(
+    val count: Int,
+    val totalSize: Long
+)
+
 data class CategoryCount(
     val category: FileCategory,
     val count: Int,

@@ -24,6 +24,10 @@ class SanDenApp : Application(), ImageLoaderFactory {
     companion object {
         const val CHANNEL_FILE_OPS = "sanden_file_ops"
         const val CHANNEL_FILE_OPS_NAME = "File Operations"
+        const val CHANNEL_MESH_STATUS = "sanden_mesh_status"
+        const val CHANNEL_MESH_STATUS_NAME = "Background Hub Status"
+        const val CHANNEL_CHAT_MESSAGES = "sanden_chat_messages"
+        const val CHANNEL_CHAT_MESSAGES_NAME = "Messages & Shared Files"
     }
 
     override fun onCreate() {
@@ -49,8 +53,31 @@ class SanDenApp : Application(), ImageLoaderFactory {
                 enableVibration(false)
             }
 
+            val meshStatusChannel = NotificationChannel(
+                CHANNEL_MESH_STATUS,
+                CHANNEL_MESH_STATUS_NAME,
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Keeps SanDen Wi-Fi Continuity Hub active in background"
+                setShowBadge(false)
+                enableVibration(false)
+                setSound(null, null)
+            }
+
+            val chatChannel = NotificationChannel(
+                CHANNEL_CHAT_MESSAGES,
+                CHANNEL_CHAT_MESSAGES_NAME,
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Instant WhatsApp-style alerts for incoming messages & files"
+                setShowBadge(true)
+                enableVibration(true)
+            }
+
             val notificationManager = getSystemService(NotificationManager::class.java)
-            notificationManager.createNotificationChannel(fileOpsChannel)
+            notificationManager.createNotificationChannels(
+                listOf(fileOpsChannel, meshStatusChannel, chatChannel)
+            )
         }
     }
 }

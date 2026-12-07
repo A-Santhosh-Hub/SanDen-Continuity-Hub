@@ -17,7 +17,11 @@ public partial class MainWindow : Window
     private const string SanStudioUrl = "https://sanstudio-hub.github.io/in/";
 
     private readonly ContinuityHubService _hub = new();
+    private TrayAndStartupService? _tray;
+    private bool _allowRealExit;
     private readonly ObservableCollection<PeerDevice> _peers = [];
+    private readonly ObservableCollection<ChatContactItem> _chatContacts = [];
+    private readonly ObservableCollection<PendingAttachment> _pendingAttachments = [];
     private readonly ObservableCollection<ProjectItem> _projects = [];
     private readonly ObservableCollection<BranchItem> _branches = [];
     private readonly ObservableCollection<SyncMessageViewModel> _displayedMessages = [];
@@ -33,10 +37,15 @@ public partial class MainWindow : Window
     private string _searchFilter = "";
     private string _modalMode = ""; // "project" or "branch"
     private bool _isPrivateChatMode;
+    private string _selectedPrivatePeerId = "";
     private long _seenPrivateMaxId;
     private bool _toastSwitchesToPrivate;
+    private string _toastTargetPeerId = "";
+    private readonly Dictionary<string, HashSet<string>> _unreadKeysByContact = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<long> _autoCopiedClipboardIds = [];
-    private readonly HashSet<string> _thumbLoadingKeys = [];
+    // BUG FIX: was a HashSet changed from the UI thread and from background tasks at the same time
+    // ("concurrent update ... corrupted its state"). Now a thread-safe set.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _thumbLoadingKeys = new();
     private readonly Dictionary<string, string> _localSentPaths = new(StringComparer.OrdinalIgnoreCase);
     private DispatcherTimer? _toastTimer;
 
@@ -67,6 +76,8 @@ public partial class MainWindow : Window
 
         ProjectsListControl.ItemsSource = _projects;
         BranchesListControl.ItemsSource = _branches;
+        ChatContactsListControl.ItemsSource = _chatContacts;
+        AttachmentPreviewList.ItemsSource = _pendingAttachments;
         ChatMessagesControl.ItemsSource = _displayedMessages;
         ClipboardListControl.ItemsSource = _clipboardMessages;
         FullVaultItemsControl.ItemsSource = _allVaultFiles;
@@ -75,7 +86,9 @@ public partial class MainWindow : Window
         DiscoveredPeersControl.ItemsSource = _peers;
 
         InitializeDefaults();
+        RebuildChatContacts();
         UpdateHiddenVaultToggleUi();
+        InitializeTrayAndBackground();
         WireServiceEvents();
 
         DataObject.AddPastingHandler(ComposerTextBox, OnComposerPaste);
@@ -83,7 +96,16 @@ public partial class MainWindow : Window
         Loaded += (_, _) =>
         {
             _hub.StartBackgroundEngine(() => _activeBaseUrl, () => _activeChannel);
-            ComposerTextBox.Focus();
+            if (App.StartInBackground && _tray?.Settings.BackgroundTrayEnabled == true && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SANDEN_SNAPSHOT_PATH")))
+            {
+                WindowState = WindowState.Minimized;
+                ShowInTaskbar = false;
+                Hide();
+            }
+            else
+            {
+                ComposerTextBox.Focus();
+            }
 
             var snapshotPath = Environment.GetEnvironmentVariable("SANDEN_SNAPSHOT_PATH");
             if (!string.IsNullOrWhiteSpace(snapshotPath))
@@ -92,15 +114,54 @@ public partial class MainWindow : Window
             }
         };
 
-        Closed += (_, _) => _hub.Dispose();
+        Closing += (_, e) =>
+        {
+            if (!_allowRealExit && _tray?.Settings.BackgroundTrayEnabled == true)
+            {
+                e.Cancel = true;
+                ShowInTaskbar = false;
+                Hide();
+                _tray.ShowMinimizeToTrayHintOnce();
+            }
+        };
+
+        Closed += (_, _) =>
+        {
+            _tray?.Dispose();
+            _hub.Dispose();
+        };
     }
 
     private async Task CaptureDiagnosticsSnapshotAsync(string pngPath)
     {
         try
         {
-            await Task.Delay(8000);
-            if (Environment.GetEnvironmentVariable("SANDEN_OPEN_PRIVATE") == "1")
+            await Task.Delay(5000);
+            var diagText = Environment.GetEnvironmentVariable("SANDEN_DIAG_SEND_TEXT");
+            if (!string.IsNullOrWhiteSpace(diagText))
+            {
+                ComposerTextBox.Text = diagText;
+                SendMessageBtn_Click(this, new RoutedEventArgs());
+                await Task.Delay(800);
+            }
+            var diagFiles = Environment.GetEnvironmentVariable("SANDEN_DIAG_SEND_FILES");
+            if (!string.IsNullOrWhiteSpace(diagFiles))
+            {
+                var fileList = diagFiles.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                await SendFilesListAsync(fileList);
+                await Task.Delay(800);
+            }
+            if (int.TryParse(Environment.GetEnvironmentVariable("SANDEN_DIAG_POST_WAIT_MS"), out var postWaitMs) && postWaitMs > 0)
+            {
+                await Task.Delay(postWaitMs);
+            }
+            var selectContact = Environment.GetEnvironmentVariable("SANDEN_SELECT_CONTACT");
+            if (!string.IsNullOrWhiteSpace(selectContact))
+            {
+                SelectChatContact(selectContact.Trim());
+                await Task.Delay(500);
+            }
+            else if (Environment.GetEnvironmentVariable("SANDEN_OPEN_PRIVATE") == "1")
             {
                 SwitchChatScope(true);
                 await Task.Delay(500);
@@ -146,12 +207,33 @@ public partial class MainWindow : Window
                     videoThumbsLoaded = _displayedMessages.Count(m => m.IsVideoFile && m.HasThumbnail),
                     videoDurationSample = _displayedMessages.FirstOrDefault(m => m.IsVideoFile)?.MediaBadgeText ?? "",
                     isPrivateMode = _isPrivateChatMode,
+                    selectedPrivatePeerId = _selectedPrivatePeerId,
+                    contacts = _chatContacts.Select(c => new
+                    {
+                        id = c.Id,
+                        name = c.Name,
+                        type = c.DeviceType,
+                        online = c.IsOnline,
+                        selected = c.IsSelected,
+                        unread = c.UnreadCount,
+                        preview = c.LastPreview
+                    }).ToArray(),
                     privateMessagesCount = _rawChannelMessages.Count(m => !string.IsNullOrEmpty(m.TargetPeerId)),
                     groupMessagesCount = _rawChannelMessages.Count(m => string.IsNullOrEmpty(m.TargetPeerId)),
                     privateBadgeText = ScopePrivateText.Text,
                     vaultFilesCount = _allVaultFiles.Count,
                     recentThumbsLoaded = _recentVaultFiles.Count(f => f.HasThumbnail),
-                    vaultSidebarStat = SidebarVaultStatText.Text
+                    vaultSidebarStat = SidebarVaultStatText.Text,
+                    lastDisplayedMessages = _displayedMessages.TakeLast(8).Select(m => new
+                    {
+                        id = m.Id,
+                        msgUid = m.MsgUid,
+                        sender = m.Sender,
+                        type = m.Type,
+                        text = m.TextContent,
+                        fileName = m.FileName,
+                        hasThumb = m.HasThumbnail
+                    }).ToArray()
                 }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(pngPath + ".json", infoJson);
 
@@ -194,14 +276,214 @@ public partial class MainWindow : Window
         EmptyChatPlaceholder.Visibility = Visibility.Visible;
     }
 
+    // FIX (W-B1): sent files are remembered by name + size (not name only), so two different
+    // files that share a name (e.g. IMG_0001.jpg) can no longer open each other.
+    private static string SentPathKey(string name, long size) => $"{name}|{size}";
+
+    private bool TryGetSentPath(string name, long size, out string path)
+    {
+        if (_localSentPaths.TryGetValue(SentPathKey(name, size), out var p) && File.Exists(p) &&
+            (size <= 0 || new FileInfo(p).Length == size))
+        {
+            path = p;
+            return true;
+        }
+        path = "";
+        return false;
+    }
+
+    // ── Pairing key (security fix A-C1/W-C1) ─────────────────────────────
+    private void RefreshPairingKeyText()
+    {
+        PairingKeyCurrentText.Text = $"This PC's key: {_hub.PairingKeyForDisplay}";
+    }
+
+    private void SavePairingKeyBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var raw = PairingKeyTextBox.Text ?? "";
+        if (!_hub.TrySetPairingKey(raw))
+        {
+            ShowToast("Pairing key must have at least 12 letters or digits.", true);
+            return;
+        }
+        PairingKeyTextBox.Text = "";
+        RefreshPairingKeyText();
+        if (PairingQrPanel.Visibility == Visibility.Visible)
+            PairingQrImage.Source = PairingQr.RenderQr(_hub.PairingQrPayload());
+        ShowToast("Pairing key saved. Reconnecting to your devices…", false);
+    }
+
+    private void TogglePairingQrBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (PairingQrPanel.Visibility == Visibility.Visible)
+        {
+            HidePairingQr();
+            return;
+        }
+        try
+        {
+            PairingQrImage.Source = PairingQr.RenderQr(_hub.PairingQrPayload());
+            PairingQrPanel.Visibility = Visibility.Visible;
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"Could not create QR code: {ex.Message}", true);
+        }
+    }
+
+    private void HidePairingQr()
+    {
+        PairingQrPanel.Visibility = Visibility.Collapsed;
+        PairingQrImage.Source = null;
+    }
+
+    private void CopyPairingKeyBtn_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Clipboard.SetText(_hub.PairingKeyForDisplay);
+            ShowToast("Pairing key copied. Paste it on your other devices, then clear your clipboard.", false);
+        }
+        catch { }
+    }
+
+    private void InitializeTrayAndBackground()
+    {
+        _tray = new TrayAndStartupService(
+            onRestoreChat: (ch, targetPeerId) => Dispatcher.InvokeAsync(() => RestoreFromTray(ch, targetPeerId)),
+            onSyncNow: () => _ = _hub.SyncMeshNowAsync(_activeChannel),
+            onExitRequested: () => Dispatcher.InvokeAsync(() =>
+            {
+                _allowRealExit = true;
+                Close();
+            }),
+            onSettingsChanged: s => Dispatcher.InvokeAsync(() => SyncBackgroundCheckboxes(s))
+        );
+        SyncBackgroundCheckboxes(_tray.Settings);
+        RefreshPairingKeyText();
+    }
+
+    private void SyncBackgroundCheckboxes(BackgroundHubSettings s)
+    {
+        BackgroundTrayCheck.IsChecked = s.BackgroundTrayEnabled;
+        AutoStartWindowsCheck.IsChecked = s.AutoStartWithWindows;
+        DesktopNotifCheck.IsChecked = s.NotificationsEnabled;
+    }
+
+    private void RestoreFromTray(string? channel, string? targetPeerId)
+    {
+        ShowInTaskbar = true;
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+
+        if (!string.IsNullOrWhiteSpace(channel))
+        {
+            _activeChannel = channel;
+            ActiveChannelTitle.Text = channel;
+        }
+        if (!string.IsNullOrWhiteSpace(targetPeerId))
+        {
+            SelectChatContact(targetPeerId);
+        }
+        else if (channel != null)
+        {
+            SelectChatContact("");
+        }
+        SwitchWorkspaceTab("Chat");
+    }
+
+    private void BackgroundSettingCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        bool enabled = BackgroundTrayCheck.IsChecked == true;
+        _tray?.SetBackgroundTrayEnabled(enabled);
+        ShowToast(enabled
+            ? "Background mode ON — closing window minimizes to System Tray."
+            : "Background mode OFF — closing window exits SanDen.", false);
+    }
+
+    private void AutoStartSettingCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        bool enabled = AutoStartWindowsCheck.IsChecked == true;
+        bool registered = _tray?.SetAutoStartWithWindows(enabled) ?? false;
+        AutoStartWindowsCheck.IsChecked = registered;
+        ShowToast(registered
+            ? "Auto-Start enabled — SanDen will launch in background on Windows sign-in."
+            : "Auto-Start with Windows disabled.", false);
+    }
+
+    private void DesktopNotifCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        bool enabled = DesktopNotifCheck.IsChecked == true;
+        _tray?.SetNotificationsEnabled(enabled);
+        ShowToast(enabled
+            ? "Windows notifications enabled for incoming messages & files."
+            : "Windows incoming chat notifications muted.", false);
+    }
+
+    private void SafeUiInvoke(Action action)
+    {
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SanDen");
+                    Directory.CreateDirectory(logDir);
+                    File.AppendAllText(Path.Combine(logDir, "ui_error.log"), $"[{DateTime.Now:O}] {ex}\n");
+                }
+                catch { }
+            }
+        });
+    }
+
+    private void ScrollChatToBottom()
+    {
+        ChatScrollViewer.ScrollToEnd();
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            ChatScrollViewer.UpdateLayout();
+            ChatScrollViewer.ScrollToEnd();
+        }, DispatcherPriority.Loaded);
+    }
+
     private void WireServiceEvents()
     {
-        _hub.PeerDiscoveredOrUpdated += peer => Dispatcher.InvokeAsync(() => OnPeerUpdated(peer));
-        _hub.ChannelsUpdated += channels => Dispatcher.InvokeAsync(() => OnChannelsUpdated(channels));
-        _hub.MessagesFetched += messages => Dispatcher.InvokeAsync(() => OnMessagesUpdated(messages, scrollIfNew: false));
-        _hub.LiveMessagePushed += msg => Dispatcher.InvokeAsync(() => OnLiveMessagePushed(msg));
-        _hub.VaultFilesFetched += files => Dispatcher.InvokeAsync(() => OnVaultFilesUpdated(files));
-        _hub.ToastRequested += (msg, isErr) => Dispatcher.InvokeAsync(() => ShowToast(msg, isErr));
+        _hub.PeerDiscoveredOrUpdated += peer => SafeUiInvoke(() =>
+        {
+            OnPeerUpdated(peer);
+            _tray?.UpdateTrayTooltip(_peers.Count);
+        });
+        _hub.PeerRemoved += peerId => SafeUiInvoke(() =>
+        {
+            OnPeerRemoved(peerId);
+            _tray?.UpdateTrayTooltip(_peers.Count);
+        });
+        _hub.ChannelsUpdated += channels => SafeUiInvoke(() => OnChannelsUpdated(channels));
+        _hub.MessagesFetched += messages => SafeUiInvoke(() => OnMessagesUpdated(messages, scrollIfNew: false));
+        _hub.LiveMessagePushed += msg => SafeUiInvoke(() => OnLiveMessagePushed(msg));
+        _hub.IncomingNotificationRequested += msg => SafeUiInvoke(() =>
+        {
+            bool viewingSameChat = IsVisible && IsActive && WindowState != WindowState.Minimized &&
+                msg.Channel.Equals(_activeChannel, StringComparison.OrdinalIgnoreCase) &&
+                (string.IsNullOrEmpty(msg.TargetPeerId)
+                    ? !_isPrivateChatMode
+                    : (_isPrivateChatMode && msg.TargetPeerId.Equals(_selectedPrivatePeerId, StringComparison.OrdinalIgnoreCase)));
+            if (!viewingSameChat)
+            {
+                _tray?.ShowIncomingMessageToast(msg);
+            }
+        });
+        _hub.VaultFilesFetched += files => SafeUiInvoke(() => OnVaultFilesUpdated(files));
+        _hub.ToastRequested += (msg, isErr) => SafeUiInvoke(() => ShowToast(msg, isErr));
     }
 
     private void OnPeerUpdated(PeerDevice incoming)
@@ -218,6 +500,7 @@ public partial class MainWindow : Window
             existing.Ip = incoming.Ip;
             existing.Port = incoming.Port;
             existing.Url = incoming.Url;
+            existing.DeviceType = incoming.DeviceType;
             existing.IsUsb = incoming.IsUsb;
             if (incoming.BatteryPct >= 0) existing.BatteryPct = incoming.BatteryPct;
             if (incoming.VaultUsedBytes > 0 || incoming.StorageTotalBytes > 0)
@@ -250,6 +533,63 @@ public partial class MainWindow : Window
         AllDevicesSubText.Text = _isPrivateChatMode ? "🔒 Private 1-on-1 • " : $"All devices ({_peers.Count}) • ";
         PeerCountBadgeText.Text = _peers.Count.ToString();
         UpdateScopeIndicators();
+        RebuildChatContacts();
+    }
+
+    private void OnPeerRemoved(string peerId)
+    {
+        var toRemove = _peers.Where(p => p.Id.Equals(peerId, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (toRemove.Count == 0) return;
+
+        bool activeRemoved = toRemove.Any(p => p.Url.Equals(_activeBaseUrl, StringComparison.OrdinalIgnoreCase));
+        foreach (var p in toRemove)
+        {
+            _peers.Remove(p);
+        }
+
+        if (activeRemoved || (!_peers.Any(p => p.Url.Equals(_activeBaseUrl, StringComparison.OrdinalIgnoreCase)) && !string.IsNullOrEmpty(_activeBaseUrl)))
+        {
+            var nextPeer = _peers.FirstOrDefault(p => p.DeviceType.Equals("ANDROID", StringComparison.OrdinalIgnoreCase))
+                ?? _peers.FirstOrDefault();
+
+            if (nextPeer != null)
+            {
+                _activeBaseUrl = nextPeer.Url;
+                ManualIpTextBox.Text = nextPeer.Url;
+                UpdateConnectedDeviceCard(nextPeer);
+                ShowToast($"Peer disconnected — failed over to {nextPeer.Name} ({nextPeer.EndpointDisplay})", false);
+                _ = Task.Run(async () =>
+                {
+                    await _hub.FetchChannelsAsync(_activeBaseUrl);
+                    await _hub.FetchMessagesAsync(_activeBaseUrl, _activeChannel);
+                    await _hub.FetchVaultFilesAsync(_activeBaseUrl);
+                });
+            }
+            else
+            {
+                _activeBaseUrl = "";
+                ResetConnectedDeviceCard();
+                ShowToast("All remote peers offline — local General store active.", true);
+            }
+        }
+
+        AllDevicesSubText.Text = _isPrivateChatMode ? "🔒 Private 1-on-1 • " : $"All devices ({_peers.Count}) • ";
+        PeerCountBadgeText.Text = _peers.Count.ToString();
+        UpdateScopeIndicators();
+        RebuildChatContacts();
+    }
+
+    private void ResetConnectedDeviceCard()
+    {
+        ConnectedPhoneNameText.Text = "Scanning Wi-Fi…";
+        ConnectedPhoneIpText.Text = "Auto-discovering : 54321";
+        ConnectedPhoneBatteryText.Text = "--%";
+        ConnectedBadgeLabel.Text = "Searching…";
+        ConnectedBadgePill.Background = new SolidColorBrush(Color.FromRgb(0x1E, 0x25, 0x38));
+        ConnectedBadgeLabel.Foreground = new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
+        LiveDot.Fill = new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
+        LiveStatusText.Text = "Searching…";
+        LiveStatusText.Foreground = new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
     }
 
     private void UpdateConnectedDeviceCard(PeerDevice peer)
@@ -301,13 +641,16 @@ public partial class MainWindow : Window
     {
         int prevCount = _rawChannelMessages.Count;
         long prevLastId = _rawChannelMessages.LastOrDefault()?.Id ?? -1;
+        string prevLastUid = _rawChannelMessages.LastOrDefault()?.MsgUid ?? "";
 
-        // Preserve expanded state & loaded thumbnails across polls
+        // Preserve expanded state & loaded thumbnails across polls (collision-safe on both MsgUid and Id)
         var existingByUid = _rawChannelMessages
             .Where(m => !string.IsNullOrEmpty(m.MsgUid))
             .GroupBy(m => m.MsgUid, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-        var existingById = _rawChannelMessages.ToDictionary(m => m.Id, m => m);
+        var existingById = _rawChannelMessages
+            .GroupBy(m => m.Id)
+            .ToDictionary(g => g.Key, g => g.First());
         SyncMessageViewModel? newIncomingPrivate = null;
         foreach (var m in incoming)
         {
@@ -321,13 +664,28 @@ public partial class MainWindow : Window
                 if (string.IsNullOrEmpty(m.LocalCachedPath)) m.LocalCachedPath = old.LocalCachedPath;
                 if (!string.IsNullOrEmpty(old.VideoDurationText)) m.VideoDurationText = old.VideoDurationText;
             }
-            else if (prevCount > 0 && !_isPrivateChatMode && m.IsIncoming && !string.IsNullOrEmpty(m.TargetPeerId))
+            else if (prevCount > 0 && m.IsIncoming)
             {
-                newIncomingPrivate = m;
+                string contactKey = m.TargetPeerId ?? "";
+                bool viewingThread = string.IsNullOrEmpty(contactKey)
+                    ? !_isPrivateChatMode
+                    : (_isPrivateChatMode && contactKey.Equals(_selectedPrivatePeerId, StringComparison.OrdinalIgnoreCase));
+                if (!viewingThread)
+                {
+                    MarkContactUnread(contactKey, m);
+                    if (!string.IsNullOrEmpty(contactKey))
+                        newIncomingPrivate = m;
+                }
             }
-            if (m.IsFile && string.IsNullOrEmpty(m.LocalCachedPath) && !string.IsNullOrEmpty(m.FileHash))
+            if (m.IsFile && string.IsNullOrEmpty(m.LocalCachedPath))
             {
-                var localDedup = _hub.Store.ResolveExistingFile(m.FileHash, m.FileSize);
+                var localDedup = !string.IsNullOrEmpty(m.FileHash)
+                    ? _hub.Store.ResolveIndexedFile(m.FileHash, m.FileSize)
+                    : null;
+                if (string.IsNullOrEmpty(localDedup) && TryGetSentPath(m.FileName, m.FileSize, out var sentPath))
+                {
+                    localDedup = sentPath;
+                }
                 if (!string.IsNullOrEmpty(localDedup))
                 {
                     m.LocalCachedPath = localDedup;
@@ -346,34 +704,32 @@ public partial class MainWindow : Window
 
         _rawChannelMessages = incoming;
         ApplyMessageAndVaultFilters();
+        RebuildChatContacts();
 
         if (newIncomingPrivate != null)
         {
-            ShowToast($"🔒 Private message from {newIncomingPrivate.SenderDisplay} — click to open Private 1-on-1", false, clickToPrivate: true);
+            ShowToast($"🔒 Private message from {newIncomingPrivate.SenderDisplay} — click to open chat", false, clickToPrivate: true, targetPeerId: newIncomingPrivate.TargetPeerId);
         }
 
         long newLastId = incoming.LastOrDefault()?.Id ?? -1;
-        if (scrollIfNew || incoming.Count > prevCount || newLastId != prevLastId)
+        string newLastUid = incoming.LastOrDefault()?.MsgUid ?? "";
+        if (scrollIfNew || incoming.Count > prevCount || newLastId != prevLastId || !newLastUid.Equals(prevLastUid, StringComparison.OrdinalIgnoreCase))
         {
-            ChatScrollViewer.ScrollToEnd();
+            ScrollChatToBottom();
         }
     }
 
     private void OnLiveMessagePushed(SyncMessageViewModel msg)
     {
-        if (!string.IsNullOrEmpty(msg.TargetPeerId) && !msg.TargetPeerId.Equals(_hub.PcId, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
         bool isPrivateMsg = !string.IsNullOrEmpty(msg.TargetPeerId);
+        string contactKey = msg.TargetPeerId ?? "";
 
         if (msg.IsClipboard && msg.IsIncoming && !string.IsNullOrEmpty(msg.TextContent) && _autoCopiedClipboardIds.Add(msg.Id))
         {
             try
             {
                 Clipboard.SetText(msg.TextContent);
-                if (!isPrivateMsg || _isPrivateChatMode)
+                if (!isPrivateMsg || (_isPrivateChatMode && contactKey.Equals(_selectedPrivatePeerId, StringComparison.OrdinalIgnoreCase)))
                 {
                     ShowToast("Phone clipboard synced to Windows clipboard!", false);
                 }
@@ -384,22 +740,54 @@ public partial class MainWindow : Window
         if (!msg.Channel.Equals(_activeChannel, StringComparison.OrdinalIgnoreCase))
         {
             NotificationDot.Visibility = Visibility.Visible;
+            if (msg.IsIncoming) MarkContactUnread(contactKey, msg);
+            RebuildChatContacts();
             return;
         }
 
-        if (_rawChannelMessages.All(m => m.Id != msg.Id && (string.IsNullOrEmpty(msg.MsgUid) || !m.MsgUid.Equals(msg.MsgUid, StringComparison.OrdinalIgnoreCase))))
+        bool alreadyPresent = !string.IsNullOrEmpty(msg.MsgUid)
+            ? _rawChannelMessages.Any(m => !string.IsNullOrEmpty(m.MsgUid) && m.MsgUid.Equals(msg.MsgUid, StringComparison.OrdinalIgnoreCase))
+            : _rawChannelMessages.Any(m => m.Id == msg.Id);
+
+        if (!alreadyPresent)
         {
+            if (msg.IsFile && string.IsNullOrEmpty(msg.LocalCachedPath))
+            {
+                var localDedup = !string.IsNullOrEmpty(msg.FileHash)
+                    ? _hub.Store.ResolveIndexedFile(msg.FileHash, msg.FileSize)
+                    : null;
+                if (string.IsNullOrEmpty(localDedup) && TryGetSentPath(msg.FileName, msg.FileSize, out var sentPath))
+                {
+                    localDedup = sentPath;
+                }
+                if (!string.IsNullOrEmpty(localDedup))
+                {
+                    msg.LocalCachedPath = localDedup;
+                    msg.IsZeroCopyOrigin = _hub.Store.IsZeroCopyOriginPath(localDedup);
+                }
+            }
             if (msg.IsMediaFile) LoadMessageMediaThumbnailAsync(msg);
             _rawChannelMessages.Add(msg);
-            ApplyMessageAndVaultFilters();
 
-            if (isPrivateMsg == _isPrivateChatMode)
+            bool viewingThisThread = isPrivateMsg
+                ? (_isPrivateChatMode && contactKey.Equals(_selectedPrivatePeerId, StringComparison.OrdinalIgnoreCase))
+                : !_isPrivateChatMode;
+
+            if (!viewingThisThread && msg.IsIncoming)
             {
-                ChatScrollViewer.ScrollToEnd();
+                MarkContactUnread(contactKey, msg);
+            }
+
+            ApplyMessageAndVaultFilters();
+            RebuildChatContacts();
+
+            if (viewingThisThread)
+            {
+                ScrollChatToBottom();
             }
             else if (isPrivateMsg && msg.IsIncoming)
             {
-                ShowToast($"🔒 Private message from {msg.SenderDisplay} — click to open Private 1-on-1", false, clickToPrivate: true);
+                ShowToast($"🔒 Private message from {msg.SenderDisplay} — click to open chat", false, clickToPrivate: true, targetPeerId: contactKey);
             }
         }
     }
@@ -450,8 +838,10 @@ public partial class MainWindow : Window
 
     private void LoadMessageMediaThumbnailAsync(SyncMessageViewModel msg)
     {
-        string key = $"msg_{msg.Id}";
-        if (!_thumbLoadingKeys.Add(key) || string.IsNullOrEmpty(_activeBaseUrl)) return;
+        var safeUid = string.IsNullOrWhiteSpace(msg.MsgUid)
+            ? $"msg_{msg.Id}"
+            : string.Concat(msg.MsgUid.Select(ch => char.IsLetterOrDigit(ch) || ch == '_' ? ch : '_'));
+        if (!_thumbLoadingKeys.TryAdd(safeUid, 0)) return;
 
         var url = _activeBaseUrl;
         _ = Task.Run(async () =>
@@ -462,9 +852,9 @@ public partial class MainWindow : Window
                 string? knownLocal = msg.LocalCachedPath;
                 if (string.IsNullOrEmpty(knownLocal) && !string.IsNullOrEmpty(msg.FileHash))
                 {
-                    knownLocal = _hub.Store.ResolveExistingFile(msg.FileHash, msg.FileSize);
+                    knownLocal = _hub.Store.ResolveIndexedFile(msg.FileHash, msg.FileSize);
                 }
-                if (string.IsNullOrEmpty(knownLocal) && _localSentPaths.TryGetValue(msg.FileName, out var sentPath) && File.Exists(sentPath))
+                if (string.IsNullOrEmpty(knownLocal) && TryGetSentPath(msg.FileName, msg.FileSize, out var sentPath))
                 {
                     knownLocal = sentPath;
                 }
@@ -478,7 +868,7 @@ public partial class MainWindow : Window
                 if (!string.IsNullOrEmpty(knownLocal) && File.Exists(knownLocal))
                 {
                     ImageSource? localBmp = msg.IsVideoFile
-                        ? _hub.ExtractWindowsVideoThumbnail(knownLocal, $"msg_{msg.Id}", 460, 290)
+                        ? _hub.ExtractWindowsVideoThumbnail(knownLocal, safeUid, 460, 290)
                         : ContinuityHubService.LoadThumbnailFrozen(knownLocal, 380);
                     if (localBmp != null)
                     {
@@ -491,11 +881,34 @@ public partial class MainWindow : Window
                     }
                 }
 
-                // 2) Try Android server fast thumbnail endpoint (extracts video keyframe & duration on phone!)
+                // 2) Pull blob by SHA-256 from ANY online peer (PC or Phone) that has this file
+                if (!string.IsNullOrEmpty(msg.FileHash) && (msg.IsImageFile || msg.FileSize <= 80L * 1024 * 1024))
+                {
+                    var peerBlob = await _hub.DownloadBlobFromAnyPeerAsync(msg.FileHash, msg.FileName, msg.FileSize);
+                    if (!string.IsNullOrEmpty(peerBlob) && File.Exists(peerBlob))
+                    {
+                        ImageSource? blobBmp = msg.IsVideoFile
+                            ? _hub.ExtractWindowsVideoThumbnail(peerBlob, safeUid, 460, 290)
+                            : ContinuityHubService.LoadThumbnailFrozen(peerBlob, 380);
+                        if (blobBmp != null)
+                        {
+                            await Dispatcher.InvokeAsync(() =>
+                            {
+                                msg.LocalCachedPath = peerBlob;
+                                msg.Thumbnail = blobBmp;
+                            });
+                            return;
+                        }
+                    }
+                }
+
+                if (string.IsNullOrEmpty(url)) return;
+
+                // 3) Fallback to Android server thumbnail / message download endpoints
                 var (srvThumb, durText) = await _hub.FetchServerThumbnailAsync(
                     url,
                     $"/api/messages/thumbnail?id={msg.Id}",
-                    $"msg_{msg.Id}",
+                    safeUid,
                     decodeWidth: 420);
 
                 if (srvThumb != null)
@@ -508,14 +921,13 @@ public partial class MainWindow : Window
                     return;
                 }
 
-                // 3) Fallback for older phone server or images: download into cache and extract locally on Windows
                 if (msg.IsImageFile || msg.FileSize <= 80L * 1024 * 1024)
                 {
-                    var local = await _hub.DownloadFileAsync(url, $"/api/messages/download?id={msg.Id}", $"msg_{msg.Id}_{msg.FileName}", useThumbCache: true);
+                    var local = await _hub.DownloadFileAsync(url, $"/api/messages/download?id={msg.Id}", $"{safeUid}_{msg.FileName}", useThumbCache: true);
                     if (!string.IsNullOrEmpty(local))
                     {
                         ImageSource? bmp = msg.IsVideoFile
-                            ? _hub.ExtractWindowsVideoThumbnail(local, $"msg_{msg.Id}", 460, 290)
+                            ? _hub.ExtractWindowsVideoThumbnail(local, safeUid, 460, 290)
                             : ContinuityHubService.LoadThumbnailFrozen(local, 380);
                         if (bmp != null)
                         {
@@ -530,7 +942,7 @@ public partial class MainWindow : Window
             }
             finally
             {
-                _thumbLoadingKeys.Remove(key);
+                _thumbLoadingKeys.TryRemove(safeUid, out _);
             }
         });
     }
@@ -538,7 +950,7 @@ public partial class MainWindow : Window
     private void LoadVaultThumbnailAsync(VaultFileItem item)
     {
         string key = $"vault_{item.Id}";
-        if (!_thumbLoadingKeys.Add(key) || string.IsNullOrEmpty(_activeBaseUrl)) return;
+        if (!_thumbLoadingKeys.TryAdd(key, 0) || string.IsNullOrEmpty(_activeBaseUrl)) return;
 
         var url = _activeBaseUrl;
         _ = Task.Run(async () =>
@@ -572,7 +984,7 @@ public partial class MainWindow : Window
             }
             finally
             {
-                _thumbLoadingKeys.Remove(key);
+                _thumbLoadingKeys.TryRemove(key, out _);
             }
         });
     }
@@ -580,79 +992,248 @@ public partial class MainWindow : Window
     private string GetOutgoingTargetPeerId()
     {
         if (!_isPrivateChatMode) return "";
-        var peer = _peers.FirstOrDefault(p => p.Url == _activeBaseUrl);
-        return !string.IsNullOrEmpty(peer?.Id) ? peer.Id : _hub.PcId;
+        if (!string.IsNullOrEmpty(_selectedPrivatePeerId)) return _selectedPrivatePeerId;
+        var peer = _peers.FirstOrDefault(p => p.Url == _activeBaseUrl) ?? _peers.FirstOrDefault();
+        return peer?.Id ?? "";
     }
 
-    private void ScopeGroupBtn_Click(object sender, RoutedEventArgs e) => SwitchChatScope(false);
+    private void ScopeGroupBtn_Click(object sender, RoutedEventArgs e) => SelectChatContact("");
 
-    private void ScopePrivateBtn_Click(object sender, RoutedEventArgs e) => SwitchChatScope(true);
+    private void ScopePrivateBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var fallbackId = !string.IsNullOrEmpty(_selectedPrivatePeerId)
+            ? _selectedPrivatePeerId
+            : (_peers.FirstOrDefault(p => p.Url == _activeBaseUrl)?.Id ?? _peers.FirstOrDefault()?.Id ?? "");
+        if (string.IsNullOrEmpty(fallbackId))
+        {
+            ShowToast("No peer connected yet — select or discover a PC or mobile contact first.", true);
+            return;
+        }
+        SelectChatContact(fallbackId);
+    }
+
+    private void ChatContactItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not string contactId) return;
+        SelectChatContact(contactId);
+        SwitchWorkspaceTab("Chat");
+    }
+
+    private void SelectChatContact(string contactId)
+    {
+        var cleanId = (contactId ?? "").Trim();
+        if (string.IsNullOrEmpty(cleanId))
+        {
+            _unreadKeysByContact.Remove("");
+            SwitchChatScope(false);
+            return;
+        }
+
+        _selectedPrivatePeerId = cleanId;
+        _unreadKeysByContact.Remove(cleanId);
+
+        var matched = _peers.FirstOrDefault(p => p.Id.Equals(cleanId, StringComparison.OrdinalIgnoreCase));
+        if (matched != null && !matched.Url.Equals(_activeBaseUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            _activeBaseUrl = matched.Url;
+            ManualIpTextBox.Text = matched.Url;
+            UpdateConnectedDeviceCard(matched);
+            _ = Task.Run(async () =>
+            {
+                await _hub.FetchChannelsAsync(_activeBaseUrl);
+                await _hub.FetchMessagesAsync(_activeBaseUrl, _activeChannel);
+                await _hub.FetchVaultFilesAsync(_activeBaseUrl);
+            });
+        }
+
+        SwitchChatScope(true);
+    }
 
     private void SwitchChatScope(bool isPrivate)
     {
-        _isPrivateChatMode = isPrivate;
-        if (isPrivate)
+        if (isPrivate && string.IsNullOrEmpty(_selectedPrivatePeerId))
+        {
+            var peer = _peers.FirstOrDefault(p => p.Url == _activeBaseUrl) ?? _peers.FirstOrDefault();
+            if (peer != null) _selectedPrivatePeerId = peer.Id;
+        }
+
+        _isPrivateChatMode = isPrivate && !string.IsNullOrEmpty(_selectedPrivatePeerId);
+        _unreadKeysByContact.Remove(_isPrivateChatMode ? _selectedPrivatePeerId : "");
+
+        if (_isPrivateChatMode)
         {
             long maxPrivId = _rawChannelMessages
-                .Where(m => !string.IsNullOrEmpty(m.TargetPeerId))
+                .Where(m => m.TargetPeerId.Equals(_selectedPrivatePeerId, StringComparison.OrdinalIgnoreCase))
                 .Select(m => m.Id)
                 .DefaultIfEmpty(0)
                 .Max();
             if (maxPrivId > _seenPrivateMaxId) _seenPrivateMaxId = maxPrivId;
         }
 
-        ScopeGroupBd.Background = new SolidColorBrush(isPrivate
+        ScopeGroupBd.Background = new SolidColorBrush(_isPrivateChatMode
             ? Colors.Transparent
             : Color.FromRgb(0x2B, 0x32, 0x47));
-        ScopeGroupText.Foreground = new SolidColorBrush(isPrivate
+        ScopeGroupText.Foreground = new SolidColorBrush(_isPrivateChatMode
             ? Color.FromRgb(0x94, 0xA3, 0xB8)
             : Colors.White);
 
-        ScopePrivateBd.Background = new SolidColorBrush(isPrivate
+        ScopePrivateBd.Background = new SolidColorBrush(_isPrivateChatMode
             ? Color.FromRgb(0x4C, 0x1D, 0x24)
             : Colors.Transparent);
-        ScopePrivateText.Foreground = new SolidColorBrush(isPrivate
+        ScopePrivateText.Foreground = new SolidColorBrush(_isPrivateChatMode
             ? Color.FromRgb(0xFC, 0xA5, 0xA5)
             : Color.FromRgb(0x94, 0xA3, 0xB8));
 
-        PrivateScopeBanner.Visibility = isPrivate ? Visibility.Visible : Visibility.Collapsed;
-        AllDevicesSubText.Text = isPrivate ? "🔒 Private 1-on-1 • " : $"All devices ({_peers.Count}) • ";
+        PrivateScopeBanner.Visibility = _isPrivateChatMode ? Visibility.Visible : Visibility.Collapsed;
+        AllDevicesSubText.Text = _isPrivateChatMode ? "🔒 Private 1-on-1 • " : $"All devices ({_peers.Count}) • ";
 
         ApplyMessageAndVaultFilters();
-        ChatScrollViewer.ScrollToEnd();
+        RebuildChatContacts();
+        ScrollChatToBottom();
+    }
+
+    private void MarkContactUnread(string contactKey, SyncMessageViewModel msg)
+    {
+        var msgKey = !string.IsNullOrEmpty(msg.MsgUid) ? msg.MsgUid : $"{msg.Id}_{msg.Timestamp}";
+        if (!_unreadKeysByContact.TryGetValue(contactKey, out var set))
+        {
+            set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _unreadKeysByContact[contactKey] = set;
+        }
+        set.Add(msgKey);
+    }
+
+    private string ResolveContactDisplayName(string peerId)
+    {
+        var peer = _peers.FirstOrDefault(p => p.Id.Equals(peerId, StringComparison.OrdinalIgnoreCase));
+        if (peer != null && !string.IsNullOrWhiteSpace(peer.Name)) return peer.Name;
+
+        var incomingMsg = _rawChannelMessages.LastOrDefault(m =>
+            m.TargetPeerId.Equals(peerId, StringComparison.OrdinalIgnoreCase) && m.IsIncoming && !string.IsNullOrWhiteSpace(m.Sender));
+        return incomingMsg != null ? incomingMsg.Sender : peerId;
+    }
+
+    private static string FormatMessagePreview(SyncMessageViewModel? msg, string fallback)
+    {
+        if (msg == null) return fallback;
+        var body = msg.IsFile
+            ? $"📎 {msg.FileName}"
+            : (msg.IsClipboard ? $"📋 {msg.TextContent}" : msg.TextContent);
+        body = (body ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return string.IsNullOrEmpty(body) ? fallback : body;
+    }
+
+    private void RebuildChatContacts()
+    {
+        if (ChatContactsListControl == null) return;
+
+        var items = new List<ChatContactItem>();
+        var lastGroupMsg = _rawChannelMessages.LastOrDefault(m => string.IsNullOrEmpty(m.TargetPeerId));
+        int groupUnread = _unreadKeysByContact.TryGetValue("", out var gSet) ? gSet.Count : 0;
+
+        items.Add(new ChatContactItem
+        {
+            Id = "",
+            Name = "All Group",
+            DeviceType = "GROUP",
+            IsOnline = _peers.Count > 0,
+            IsSelected = !_isPrivateChatMode,
+            UnreadCount = groupUnread,
+            Endpoint = _peers.Count > 0 ? $"{_peers.Count} devices" : "Mesh offline",
+            LastPreview = FormatMessagePreview(lastGroupMsg, $"Broadcast to {_peers.Count} device(s)")
+        });
+
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var candidatePeers = new List<(string Id, PeerDevice? OnlinePeer)>();
+
+        foreach (var p in _peers)
+        {
+            if (string.IsNullOrWhiteSpace(p.Id) || p.Id.Equals(_hub.PcId, StringComparison.OrdinalIgnoreCase)) continue;
+            if (seenIds.Add(p.Id)) candidatePeers.Add((p.Id, p));
+        }
+
+        foreach (var msg in _rawChannelMessages)
+        {
+            if (string.IsNullOrWhiteSpace(msg.TargetPeerId) || msg.TargetPeerId.Equals(_hub.PcId, StringComparison.OrdinalIgnoreCase)) continue;
+            if (seenIds.Add(msg.TargetPeerId)) candidatePeers.Add((msg.TargetPeerId, null));
+        }
+
+        if (!string.IsNullOrWhiteSpace(_selectedPrivatePeerId) &&
+            !_selectedPrivatePeerId.Equals(_hub.PcId, StringComparison.OrdinalIgnoreCase) &&
+            seenIds.Add(_selectedPrivatePeerId))
+        {
+            candidatePeers.Add((_selectedPrivatePeerId, null));
+        }
+
+        var ordered = candidatePeers
+            .OrderByDescending(c => c.OnlinePeer != null)
+            .ThenByDescending(c => _rawChannelMessages
+                .Where(m => m.TargetPeerId.Equals(c.Id, StringComparison.OrdinalIgnoreCase))
+                .Select(m => m.Timestamp)
+                .DefaultIfEmpty(0)
+                .Max())
+            .ThenBy(c => c.OnlinePeer?.Name ?? ResolveContactDisplayName(c.Id), StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (id, onlinePeer) in ordered)
+        {
+            var lastMsg = _rawChannelMessages.LastOrDefault(m => m.TargetPeerId.Equals(id, StringComparison.OrdinalIgnoreCase));
+            int unread = _unreadKeysByContact.TryGetValue(id, out var uSet) ? uSet.Count : 0;
+            bool isPc = onlinePeer != null
+                ? (onlinePeer.DeviceType.Equals("WINDOWS", StringComparison.OrdinalIgnoreCase) || onlinePeer.DeviceType.Equals("PC", StringComparison.OrdinalIgnoreCase))
+                : id.StartsWith("pc_", StringComparison.OrdinalIgnoreCase);
+
+            items.Add(new ChatContactItem
+            {
+                Id = id,
+                Name = onlinePeer?.Name ?? ResolveContactDisplayName(id),
+                DeviceType = isPc ? "PC" : "ANDROID",
+                Url = onlinePeer?.Url ?? "",
+                IsOnline = onlinePeer != null,
+                IsSelected = _isPrivateChatMode && _selectedPrivatePeerId.Equals(id, StringComparison.OrdinalIgnoreCase),
+                UnreadCount = unread,
+                Endpoint = onlinePeer != null ? onlinePeer.EndpointDisplay : "Offline • queued sync",
+                LastPreview = FormatMessagePreview(lastMsg, onlinePeer != null ? $"{(isPc ? "PC" : "Mobile")} • Private 1-on-1" : "Offline history")
+            });
+        }
+
+        _chatContacts.Clear();
+        foreach (var item in items) _chatContacts.Add(item);
+        ContactsCountLabel.Text = items.Count.ToString();
     }
 
     private void UpdateScopeIndicators()
     {
-        var activePeerName = _peers.FirstOrDefault(p => p.Url == _activeBaseUrl)?.Name;
-        var phoneLabel = string.IsNullOrWhiteSpace(activePeerName) ? "Private" : activePeerName;
+        var targetId = !string.IsNullOrEmpty(_selectedPrivatePeerId)
+            ? _selectedPrivatePeerId
+            : (_peers.FirstOrDefault(p => p.Url == _activeBaseUrl)?.Id ?? _peers.FirstOrDefault()?.Id ?? "");
+        var peerLabel = string.IsNullOrEmpty(targetId) ? "Private" : ResolveContactDisplayName(targetId);
 
-        int privCount = _rawChannelMessages.Count(m => !string.IsNullOrEmpty(m.TargetPeerId));
-        long maxPrivId = _rawChannelMessages
-            .Where(m => !string.IsNullOrEmpty(m.TargetPeerId))
-            .Select(m => m.Id)
-            .DefaultIfEmpty(0)
-            .Max();
+        int privCount = !string.IsNullOrEmpty(targetId)
+            ? _rawChannelMessages.Count(m => m.TargetPeerId.Equals(targetId, StringComparison.OrdinalIgnoreCase))
+            : _rawChannelMessages.Count(m => !string.IsNullOrEmpty(m.TargetPeerId));
 
-        if (_isPrivateChatMode && maxPrivId > _seenPrivateMaxId)
-        {
-            _seenPrivateMaxId = maxPrivId;
-        }
+        int anyPrivateUnread = _unreadKeysByContact
+            .Where(kv => !string.IsNullOrEmpty(kv.Key))
+            .Sum(kv => kv.Value.Count);
 
-        ScopePrivateText.Text = privCount > 0 ? $"🔒 {phoneLabel} ({privCount})" : $"🔒 {phoneLabel}";
-        PrivateUnreadDot.Visibility = (!_isPrivateChatMode && maxPrivId > _seenPrivateMaxId)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        ScopePrivateText.Text = privCount > 0 ? $"🔒 {peerLabel} ({privCount})" : $"🔒 {peerLabel}";
+        PrivateUnreadDot.Visibility = anyPrivateUnread > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-        PrivateScopeBannerText.Text = $"🔒 Private 1-on-1 with {phoneLabel} • Hidden from All Group & other phones";
+        PrivateScopeBannerText.Text = $"🔒 Separate Private 1-on-1 with {peerLabel} • Hidden from All Group & all other PCs/phones";
     }
+
+    private static bool SameMessageIdentity(SyncMessageViewModel a, SyncMessageViewModel b) =>
+        (!string.IsNullOrEmpty(a.MsgUid) && !string.IsNullOrEmpty(b.MsgUid))
+            ? a.MsgUid.Equals(b.MsgUid, StringComparison.OrdinalIgnoreCase)
+            : a.Id == b.Id;
 
     private void ApplyMessageAndVaultFilters()
     {
         var q = _searchFilter.Trim();
         var scoped = _rawChannelMessages.Where(m =>
             _isPrivateChatMode
-                ? !string.IsNullOrEmpty(m.TargetPeerId)
+                ? (!string.IsNullOrEmpty(_selectedPrivatePeerId) &&
+                   m.TargetPeerId.Equals(_selectedPrivatePeerId, StringComparison.OrdinalIgnoreCase))
                 : string.IsNullOrEmpty(m.TargetPeerId));
 
         var filtered = string.IsNullOrEmpty(q)
@@ -662,14 +1243,55 @@ public partial class MainWindow : Window
                 m.FileName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
                 m.SenderDisplay.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
 
-        _displayedMessages.Clear();
-        _clipboardMessages.Clear();
-        foreach (var m in filtered)
+        // Incremental in-place update to prevent visual flicker when polling or appending new messages
+        bool prefixMatches = _displayedMessages.Count <= filtered.Count;
+        if (prefixMatches)
         {
-            _displayedMessages.Add(m);
-            if (m.IsClipboard || (!m.IsFile && m.TextContent.Length > 0))
+            for (int i = 0; i < _displayedMessages.Count; i++)
             {
-                _clipboardMessages.Add(m);
+                if (!SameMessageIdentity(_displayedMessages[i], filtered[i]))
+                {
+                    prefixMatches = false;
+                    break;
+                }
+            }
+        }
+
+        if (prefixMatches)
+        {
+            for (int i = 0; i < _displayedMessages.Count; i++)
+            {
+                var cur = _displayedMessages[i];
+                var inc = filtered[i];
+                if (cur.Thumbnail == null && inc.Thumbnail != null) cur.Thumbnail = inc.Thumbnail;
+                if (string.IsNullOrEmpty(cur.LocalCachedPath) && !string.IsNullOrEmpty(inc.LocalCachedPath))
+                {
+                    cur.LocalCachedPath = inc.LocalCachedPath;
+                    cur.IsZeroCopyOrigin = inc.IsZeroCopyOrigin;
+                }
+                if (cur.SyncedPeerCount != inc.SyncedPeerCount) cur.SyncedPeerCount = inc.SyncedPeerCount;
+            }
+            for (int i = _displayedMessages.Count; i < filtered.Count; i++)
+            {
+                var m = filtered[i];
+                _displayedMessages.Add(m);
+                if (m.IsClipboard || (!m.IsFile && m.TextContent.Length > 0))
+                {
+                    _clipboardMessages.Add(m);
+                }
+            }
+        }
+        else
+        {
+            _displayedMessages.Clear();
+            _clipboardMessages.Clear();
+            foreach (var m in filtered)
+            {
+                _displayedMessages.Add(m);
+                if (m.IsClipboard || (!m.IsFile && m.TextContent.Length > 0))
+                {
+                    _clipboardMessages.Add(m);
+                }
             }
         }
 
@@ -711,6 +1333,27 @@ public partial class MainWindow : Window
             if (e.Key == Key.Space && _lightboxIndex >= 0 && _lightboxIndex < _lightboxItems.Count && _lightboxItems[_lightboxIndex].IsVideo)
             {
                 ToggleLightboxVideoPlayback();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (e.Key == Key.Escape && _pendingAttachments.Count > 0 && IsChatInputContextActive)
+        {
+            ClearAttachments();
+            e.Handled = true;
+            return;
+        }
+
+        // Ctrl+V anywhere in the chat view (even if the message box is not focused) -> WhatsApp-style preview tray.
+        // When the composer itself is focused, its own paste handler (OnComposerPaste) stages the clipboard instead.
+        if (e.Key == Key.V && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control &&
+            IsChatInputContextActive && !ReferenceEquals(Keyboard.FocusedElement, ComposerTextBox) &&
+            Keyboard.FocusedElement is not TextBox)
+        {
+            if (TryReadClipboardMedia(out var clipPaths, out var clipTemp))
+            {
+                StageAttachments(clipPaths, clipTemp);
                 e.Handled = true;
                 return;
             }
@@ -788,12 +1431,12 @@ public partial class MainWindow : Window
         ActiveChannelTitle.Text = _activeBranch == "main" ? _activeChannel : $"{_activeChannel} / {_activeBranch}";
         foreach (var p in _projects) p.IsSelected = p.Name == name;
 
-        _rawChannelMessages.Clear();
-        _displayedMessages.Clear();
+        OnMessagesUpdated(_hub.GetLocalChannelMessages(_activeChannel), scrollIfNew: true);
         if (!string.IsNullOrEmpty(_activeBaseUrl))
         {
             _ = _hub.FetchMessagesAsync(_activeBaseUrl, _activeChannel);
         }
+        _ = _hub.SyncMeshNowAsync(_activeChannel);
     }
 
     private void BranchItem_Click(object sender, RoutedEventArgs e)
@@ -897,18 +1540,18 @@ public partial class MainWindow : Window
 
     private void OnComposerPaste(object sender, DataObjectPastingEventArgs e)
     {
-        // 1) Support pasting copied files from Windows Explorer
+        // 1) Copied files from Explorer (images, videos, zip, any file) -> WhatsApp-style preview tray
         if (e.DataObject.GetDataPresent(DataFormats.FileDrop))
         {
             if (e.DataObject.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
             {
                 e.CancelCommand();
-                _ = SendFilesListAsync(files);
+                StageAttachments(files);
                 return;
             }
         }
 
-        // 2) Support pasting screenshots / copied images directly (Win+Shift+S / PrtScn)!
+        // 2) Copied images / screenshots (Win+Shift+S, PrtScn, "Copy image" from browser) -> preview tray
         if (Clipboard.ContainsImage())
         {
             var bmpSource = Clipboard.GetImage();
@@ -918,8 +1561,7 @@ public partial class MainWindow : Window
                 var tempPng = SaveBitmapSourceToPng(bmpSource);
                 if (!string.IsNullOrEmpty(tempPng))
                 {
-                    ShowToast("Sending pasted screenshot to Phone Vault…", false);
-                    _ = SendFilesListAsync([tempPng]);
+                    StageAttachments([tempPng], isTemp: true);
                 }
                 return;
             }
@@ -965,8 +1607,162 @@ public partial class MainWindow : Window
         LargePasteBanner.Visibility = Visibility.Collapsed;
     }
 
+    // ── WhatsApp-style attachment preview tray (Ctrl+V / drop / attach -> preview -> Send) ──
+
+    private const int MaxStagedAttachments = 30;
+
+    private bool IsChatInputContextActive =>
+        ChatWorkspaceView.Visibility == Visibility.Visible && MediaLightboxOverlay.Visibility != Visibility.Visible;
+
+    private static bool TryReadClipboardMedia(out List<string> paths, out bool isTemp)
+    {
+        paths = [];
+        isTemp = false;
+        try
+        {
+            if (Clipboard.ContainsFileDropList())
+            {
+                paths = Clipboard.GetFileDropList().Cast<string>().Where(File.Exists).ToList();
+                if (paths.Count > 0) return true;
+            }
+            if (Clipboard.ContainsImage())
+            {
+                var img = Clipboard.GetImage();
+                var png = img != null ? SaveBitmapSourceToPng(img) : null;
+                if (!string.IsNullOrEmpty(png))
+                {
+                    paths = [png];
+                    isTemp = true;
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private void StageAttachments(IEnumerable<string> paths, bool isTemp = false)
+    {
+        int added = 0;
+        foreach (var raw in paths)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || !File.Exists(raw)) continue;
+            if (_pendingAttachments.Count >= MaxStagedAttachments)
+            {
+                ShowToast($"Preview tray holds up to {MaxStagedAttachments} files at a time — send these first.", true);
+                break;
+            }
+            if (_pendingAttachments.Any(a => a.Path.Equals(raw, StringComparison.OrdinalIgnoreCase))) continue;
+
+            var fi = new FileInfo(raw);
+            var item = new PendingAttachment { Path = fi.FullName, Name = fi.Name, SizeBytes = fi.Length, IsTemp = isTemp };
+            _pendingAttachments.Add(item);
+            added++;
+            if (item.IsMedia) LoadPendingThumbnailAsync(item);
+        }
+
+        if (added == 0 && _pendingAttachments.Count == 0) return;
+        RefreshAttachmentPanel();
+        ComposerTextBox.Focus();
+    }
+
+    private void LoadPendingThumbnailAsync(PendingAttachment item)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                ImageSource? thumb = item.IsVideo
+                    ? _hub.ExtractWindowsVideoThumbnail(item.Path, $"pend_{Math.Abs(item.Path.GetHashCode())}", 320, 200)
+                    : ContinuityHubService.LoadThumbnailFrozen(item.Path, 260);
+                if (thumb != null)
+                {
+                    await Dispatcher.InvokeAsync(() => item.Thumbnail = thumb);
+                }
+            }
+            catch { }
+        });
+    }
+
+    private void RefreshAttachmentPanel()
+    {
+        int n = _pendingAttachments.Count;
+        AttachmentPreviewPanel.Visibility = n > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (n == 0) return;
+        long total = _pendingAttachments.Sum(a => a.SizeBytes);
+        AttachmentPreviewTitle.Text = n == 1
+            ? $"1 file ready • {FileFormatHelper.FormatSize(total)}"
+            : $"{n} files ready • {FileFormatHelper.FormatSize(total)}";
+        ComposerPlaceholder.Text = "Add a caption…";
+    }
+
+    private void ClearAttachments()
+    {
+        _pendingAttachments.Clear();
+        AttachmentPreviewPanel.Visibility = Visibility.Collapsed;
+        ComposerPlaceholder.Text = "Type a message, paste code, or drop files...";
+    }
+
+    private void AttachmentRemove_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not PendingAttachment item) return;
+        _pendingAttachments.Remove(item);
+        if (_pendingAttachments.Count == 0) ClearAttachments(); else RefreshAttachmentPanel();
+    }
+
+    private void AttachmentCancel_Click(object sender, RoutedEventArgs e)
+    {
+        ClearAttachments();
+        ComposerTextBox.Focus();
+    }
+
+    private void AttachmentAddMore_Click(object sender, RoutedEventArgs e) => SendFilesBtn_Click(sender, e);
+
+    private async void AttachmentSend_Click(object sender, RoutedEventArgs e) => await SendPendingAttachmentsAsync();
+
+    private async Task SendPendingAttachmentsAsync()
+    {
+        if (_pendingAttachments.Count == 0) return;
+
+        var outTarget = GetOutgoingTargetPeerId();
+        if (_isPrivateChatMode && string.IsNullOrEmpty(outTarget))
+        {
+            ShowToast("Select a peer device for Private 1-on-1 file sharing first.", true);
+            return;
+        }
+
+        var paths = _pendingAttachments.Select(a => a.Path).ToList();
+        string caption;
+        if (!string.IsNullOrEmpty(_stagedLargeText))
+        {
+            caption = _stagedLargeText;
+            _stagedLargeText = null;
+            LargePasteBanner.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            caption = ComposerTextBox.Text.Trim();
+        }
+        ComposerTextBox.Clear();
+        ClearAttachments();
+
+        await SendFilesListAsync(paths);
+
+        if (!string.IsNullOrWhiteSpace(caption))
+        {
+            var payloadText = _activeBranch == "main" ? caption : $"[{_activeBranch}] {caption}";
+            await _hub.SendMessageAsync(_activeBaseUrl, _activeChannel, payloadText, "TEXT", targetPeerId: outTarget);
+        }
+    }
+
     private async void SendMessageBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_pendingAttachments.Count > 0)
+        {
+            await SendPendingAttachmentsAsync();
+            return;
+        }
+
         string textToSend;
         if (!string.IsNullOrEmpty(_stagedLargeText))
         {
@@ -981,19 +1777,21 @@ public partial class MainWindow : Window
         }
 
         if (string.IsNullOrEmpty(textToSend)) return;
-        if (_isPrivateChatMode && string.IsNullOrEmpty(_activeBaseUrl))
+        var outTarget = GetOutgoingTargetPeerId();
+        if (_isPrivateChatMode && string.IsNullOrEmpty(outTarget))
         {
             ShowToast("Select a peer device for Private 1-on-1 chat first.", true);
             return;
         }
 
         var payloadText = _activeBranch == "main" ? textToSend : $"[{_activeBranch}] {textToSend}";
-        await _hub.SendMessageAsync(_activeBaseUrl, _activeChannel, payloadText, "TEXT", targetPeerId: GetOutgoingTargetPeerId());
+        await _hub.SendMessageAsync(_activeBaseUrl, _activeChannel, payloadText, "TEXT", targetPeerId: outTarget);
     }
 
     private async void SendClipboardBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (_isPrivateChatMode && string.IsNullOrEmpty(_activeBaseUrl))
+        var outTarget = GetOutgoingTargetPeerId();
+        if (_isPrivateChatMode && string.IsNullOrEmpty(outTarget))
         {
             ShowToast("Select a peer device for Private 1-on-1 clipboard sync first.", true);
             return;
@@ -1004,7 +1802,7 @@ public partial class MainWindow : Window
             var list = Clipboard.GetFileDropList().Cast<string>().Where(File.Exists).ToArray();
             if (list.Length > 0)
             {
-                await SendFilesListAsync(list);
+                StageAttachments(list);
                 return;
             }
         }
@@ -1017,8 +1815,7 @@ public partial class MainWindow : Window
                 var png = SaveBitmapSourceToPng(img);
                 if (!string.IsNullOrEmpty(png))
                 {
-                    ShowToast("Pushing clipboard image to Phone…", false);
-                    await SendFilesListAsync([png]);
+                    StageAttachments([png], isTemp: true);
                     return;
                 }
             }
@@ -1050,7 +1847,7 @@ public partial class MainWindow : Window
         };
         if (dlg.ShowDialog() == true && dlg.FileNames.Length > 0)
         {
-            _ = SendFilesListAsync(dlg.FileNames);
+            StageAttachments(dlg.FileNames);
         }
     }
 
@@ -1066,13 +1863,41 @@ public partial class MainWindow : Window
         };
         if (dlg.ShowDialog() == true && dlg.FileNames.Length > 0)
         {
-            _ = SendFilesListAsync(dlg.FileNames);
+            StageAttachments(dlg.FileNames);
         }
+    }
+
+    private void BindLiveTransferBanner(TransferProgressItem tx)
+    {
+        void RefreshBanner()
+        {
+            ChatLiveTransferText.Text = $"{tx.FileName} • {tx.StatusText}";
+            ChatLiveTransferPctText.Text = $"{(int)Math.Round(tx.Progress * 100)}%";
+            ChatLiveTransferBar.Value = tx.Progress;
+            ChatLiveTransferBanner.Visibility = Visibility.Visible;
+            if (tx.IsCompleted || tx.IsFailed)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(1800);
+                    SafeUiInvoke(() =>
+                    {
+                        if (!_transfers.Any(t => !t.IsCompleted && !t.IsFailed))
+                        {
+                            ChatLiveTransferBanner.Visibility = Visibility.Collapsed;
+                        }
+                    });
+                });
+            }
+        }
+        RefreshBanner();
+        tx.PropertyChanged += (_, _) => SafeUiInvoke(RefreshBanner);
     }
 
     private async Task SendFilesListAsync(IEnumerable<string> paths)
     {
-        if (_isPrivateChatMode && string.IsNullOrEmpty(_activeBaseUrl))
+        var outTarget = GetOutgoingTargetPeerId();
+        if (_isPrivateChatMode && string.IsNullOrEmpty(outTarget))
         {
             ShowToast("Select a peer device for Private 1-on-1 file sharing first.", true);
             return;
@@ -1081,30 +1906,33 @@ public partial class MainWindow : Window
         var valid = paths.Where(File.Exists).ToList();
         if (valid.Count == 0) return;
 
-        var targetLabel = string.IsNullOrEmpty(_activeBaseUrl) ? "Mesh (Zero-Copy Queue)" : ConnectedPhoneNameText.Text;
-        ShowToast($"Indexing & sharing {valid.Count} file(s) to {targetLabel}…", false);
+        var targetLabel = _isPrivateChatMode
+            ? ResolveContactDisplayName(outTarget)
+            : (_peers.Count > 0 ? $"All Group ({_peers.Count} peers)" : "Mesh (Zero-Copy Queue)");
+        ShowToast($"Sending {valid.Count} file(s) to {targetLabel}…", false);
 
         foreach (var filePath in valid)
         {
             var fi = new FileInfo(filePath);
-            _localSentPaths[fi.Name] = filePath;
+            _localSentPaths[SentPathKey(fi.Name, fi.Length)] = filePath;
             var tx = new TransferProgressItem
             {
                 FileName = fi.Name,
                 Direction = "UPLOAD",
                 TotalBytes = fi.Length,
-                PeerName = ConnectedPhoneNameText.Text,
+                PeerName = targetLabel,
                 StatusText = "Starting upload…"
             };
             _transfers.Insert(0, tx);
+            BindLiveTransferBanner(tx);
 
             await _hub.UploadFileAsync(
                 _activeBaseUrl,
                 _activeChannel,
                 filePath,
                 tx,
-                action => Dispatcher.InvokeAsync(action),
-                targetPeerId: GetOutgoingTargetPeerId());
+                action => SafeUiInvoke(action),
+                targetPeerId: outTarget);
         }
     }
 
@@ -1122,7 +1950,7 @@ public partial class MainWindow : Window
             e.Data.GetData(DataFormats.FileDrop) is string[] files &&
             files.Length > 0)
         {
-            _ = SendFilesListAsync(files);
+            StageAttachments(files);
         }
     }
 
@@ -1239,7 +2067,7 @@ public partial class MainWindow : Window
             IsVideo = m.IsVideoFile,
             DownloadEndpoint = $"/api/messages/download?id={m.Id}",
             CacheFileName = $"msg_{m.Id}_{m.FileName}",
-            LocalPath = m.LocalCachedPath ?? _hub.Store.ResolveExistingFile(m.FileHash, m.FileSize),
+            LocalPath = m.LocalCachedPath ?? _hub.Store.ResolveIndexedFile(m.FileHash, m.FileSize),
             FileHash = m.FileHash,
             Thumbnail = m.Thumbnail,
             SourceLabel = m.SenderDisplay
@@ -1288,14 +2116,15 @@ public partial class MainWindow : Window
 
         // Resolve local path from cache, Downloads\SanDen, or sent map; otherwise download from phone
         string? local = item.LocalPath;
-        if (string.IsNullOrEmpty(local) && _localSentPaths.TryGetValue(item.Title, out var sent) && File.Exists(sent))
+        if (string.IsNullOrEmpty(local) && TryGetSentPath(item.Title, item.SizeBytes, out var sent))
         {
             local = sent;
         }
         if (string.IsNullOrEmpty(local))
         {
             var savedCopy = Path.Combine(_hub.SaveDirectory, item.Title);
-            if (File.Exists(savedCopy) && new FileInfo(savedCopy).Length > 0)
+            if (File.Exists(savedCopy) && new FileInfo(savedCopy).Length > 0 &&
+                (item.SizeBytes <= 0 || new FileInfo(savedCopy).Length == item.SizeBytes))
                 local = savedCopy;
         }
         if (string.IsNullOrEmpty(local))
@@ -1511,7 +2340,7 @@ public partial class MainWindow : Window
         var item = _lightboxItems[_lightboxIndex];
         var existing = (!string.IsNullOrEmpty(item.LocalPath) && File.Exists(item.LocalPath))
             ? item.LocalPath
-            : _hub.Store.ResolveExistingFile(item.FileHash, item.SizeBytes);
+            : _hub.Store.ResolveIndexedFile(item.FileHash, item.SizeBytes);
         if (!string.IsNullOrEmpty(existing))
         {
             ShowToast($"Opening existing local copy (0 duplicates): {Path.GetFileName(existing)}", false);
@@ -1530,7 +2359,7 @@ public partial class MainWindow : Window
     {
         var existingLocal = (!string.IsNullOrEmpty(vm.LocalCachedPath) && File.Exists(vm.LocalCachedPath))
             ? vm.LocalCachedPath
-            : _hub.Store.ResolveExistingFile(vm.FileHash, vm.FileSize);
+            : _hub.Store.ResolveIndexedFile(vm.FileHash, vm.FileSize);
 
         if (!string.IsNullOrEmpty(existingLocal))
         {
@@ -1670,6 +2499,7 @@ public partial class MainWindow : Window
         if (sender is not Button btn || btn.Tag is not PeerDevice peer) return;
         _activeBaseUrl = peer.Url;
         UpdateConnectedDeviceCard(peer);
+        SelectChatContact(peer.Id);
         await _hub.FetchChannelsAsync(_activeBaseUrl);
         await _hub.FetchMessagesAsync(_activeBaseUrl, _activeChannel);
         await _hub.FetchVaultFilesAsync(_activeBaseUrl);
@@ -1722,9 +2552,10 @@ public partial class MainWindow : Window
         await _hub.FetchVaultFilesAsync(_activeBaseUrl);
     }
 
-    private void ShowToast(string text, bool isError, bool clickToPrivate = false)
+    private void ShowToast(string text, bool isError, bool clickToPrivate = false, string? targetPeerId = "")
     {
         _toastSwitchesToPrivate = clickToPrivate;
+        _toastTargetPeerId = targetPeerId ?? "";
         InlineToastText.Text = text;
         InlineToastBanner.Background = new SolidColorBrush(isError
             ? Color.FromRgb(0x3B, 0x12, 0x19)
@@ -1754,8 +2585,13 @@ public partial class MainWindow : Window
         _toastTimer?.Stop();
         if (_toastSwitchesToPrivate)
         {
+            var jumpId = _toastTargetPeerId;
             _toastSwitchesToPrivate = false;
-            SwitchChatScope(true);
+            _toastTargetPeerId = "";
+            if (!string.IsNullOrEmpty(jumpId))
+                SelectChatContact(jumpId);
+            else
+                SwitchChatScope(true);
             SwitchWorkspaceTab("Chat");
         }
     }

@@ -6,7 +6,7 @@ import androidx.room.TypeConverters
 
 @Database(
     entities = [VaultFileEntity::class, SyncMessageEntity::class, SyncChannelEntity::class],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 @TypeConverters(FileCategoryConverter::class)

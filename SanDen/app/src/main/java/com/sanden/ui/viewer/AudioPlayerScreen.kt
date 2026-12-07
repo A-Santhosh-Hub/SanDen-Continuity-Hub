@@ -78,10 +78,11 @@ fun AudioPlayerScreen(
     var isSeeking by remember { mutableStateOf(false) }
     var seekProgress by remember { mutableFloatStateOf(0f) }
 
-    val exoPlayer = remember(currentFile?.path) {
-        if (currentFile != null) {
+    val currentPath = currentFile?.path
+    val exoPlayer = remember(currentPath) {
+        if (currentPath != null) {
             ExoPlayer.Builder(context).build().apply {
-                val mediaItem = MediaItem.fromUri(Uri.fromFile(File(currentFile!!.path)))
+                val mediaItem = MediaItem.fromUri(Uri.fromFile(File(currentPath)))
                 setMediaItem(mediaItem)
                 prepare()
                 playWhenReady = true

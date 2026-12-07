@@ -351,8 +351,9 @@ fun FolderBrowserScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        if (renameFileName.isNotBlank()) {
-                            viewModel.renameFile(fileToRename!!, renameFileName.trim())
+                        val target = fileToRename
+                        if (target != null && renameFileName.isNotBlank()) {
+                            viewModel.renameFile(target, renameFileName.trim())
                             showRenameDialog = false
                             fileToRename = null
                         }

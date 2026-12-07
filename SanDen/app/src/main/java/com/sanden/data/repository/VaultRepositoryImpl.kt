@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -137,7 +138,9 @@ class VaultRepositoryImpl @Inject constructor(
                         vaultFileDao.update(
                             existing.copy(
                                 size = mod.size,
-                                lastModified = mod.lastModified
+                                lastModified = mod.lastModified,
+                                // BUG FIX (A-M5): content changed -> old SHA-256 is stale.
+                                sha256 = ""
                             )
                         )
                     } else {
@@ -247,8 +250,7 @@ class VaultRepositoryImpl @Inject constructor(
             val entity = vaultFileDao.getByPath(path)
             if (entity != null) {
                 if (entity.isDirectory) {
-                    val all = vaultFileDao.getAll()
-                    val toDelete = all.filter { it.path == path || it.path.startsWith("$path/") }.map { it.path }
+                    val toDelete = vaultFileDao.getByPathOrUnder(path, likePrefix(path)).map { it.path }
                     toDelete.chunked(500).forEach { vaultFileDao.deleteByPaths(it) }
                 } else {
                     vaultFileDao.deleteByPaths(listOf(path))
@@ -270,7 +272,7 @@ class VaultRepositoryImpl @Inject constructor(
                         updateDirectoryPaths(file.path, newPath)
                     } else {
                         val updatedFile = buildVaultFileFromPath(newPath)
-                        vaultFileDao.update(updatedFile.toEntity().copy(id = oldEntity.id))
+                        vaultFileDao.update(updatedFile.toEntity().copy(id = oldEntity.id, sha256 = oldEntity.sha256))
                     }
                 }
                 val resultFile = buildVaultFileFromPath(newPath)
@@ -312,7 +314,7 @@ class VaultRepositoryImpl @Inject constructor(
                         updateDirectoryPaths(sourcePath, newPath)
                     } else {
                         val moved = buildVaultFileFromPath(newPath)
-                        vaultFileDao.update(moved.toEntity().copy(id = oldEntity.id))
+                        vaultFileDao.update(moved.toEntity().copy(id = oldEntity.id, sha256 = oldEntity.sha256))
                     }
                 }
                 Result.success(buildVaultFileFromPath(newPath))
@@ -360,14 +362,18 @@ class VaultRepositoryImpl @Inject constructor(
         fileObserverManager.startWatching(storage.getInternalVaultPath())
         observerJob?.cancel()
         observerJob = repoScope.launch {
-            fileObserverManager.events.collect { event ->
-                Log.d(TAG, "FileObserver event: ${event.eventType} on ${event.path}")
-                try {
-                    scanVault()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Auto-scan on file event failed", e)
+            // PERF FIX (A-P4): copying 1,000 files used to trigger ~3,000 full rescans.
+            // Events are now coalesced: one scan after 1.5 s of quiet.
+            @OptIn(kotlinx.coroutines.FlowPreview::class)
+            fileObserverManager.events
+                .debounce(1_500L)
+                .collect {
+                    try {
+                        scanVault()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Auto-scan on file event failed", e)
+                    }
                 }
-            }
         }
     }
 
@@ -408,12 +414,21 @@ class VaultRepositoryImpl @Inject constructor(
         )
     }
 
+    /** LIKE pattern matching everything below [dir]; escapes %, _ and the escape char itself. */
+    private fun likePrefix(dir: String): String {
+        val escaped = dir.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return "$escaped/%"
+    }
+
     private suspend fun updateDirectoryPaths(oldDirPath: String, newDirPath: String) {
-        val allEntities = vaultFileDao.getAll()
-        val affected = allEntities.filter { it.path == oldDirPath || it.path.startsWith("$oldDirPath/") }
+        val affected = vaultFileDao.getByPathOrUnder(oldDirPath, likePrefix(oldDirPath))
         for (entity in affected) {
-            val updatedPath = entity.path.replaceFirst(oldDirPath, newDirPath)
-            val updatedParent = entity.parentPath.replaceFirst(oldDirPath, newDirPath)
+            val updatedPath = newDirPath + entity.path.removePrefix(oldDirPath)
+            val updatedParent = if (entity.parentPath.startsWith(oldDirPath)) {
+                newDirPath + entity.parentPath.removePrefix(oldDirPath)
+            } else {
+                entity.parentPath
+            }
             val updatedName = if (entity.path == oldDirPath) File(newDirPath).name else entity.name
             vaultFileDao.update(
                 entity.copy(

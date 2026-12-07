@@ -51,6 +51,9 @@ public sealed class MeshStoreService
     private HashIndexData _hashData = new();
     private MeshStoreData _meshData = new();
     private bool _dirty;
+    private readonly Dictionary<string, StoredMeshMessage> _byUid = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Timer _flushTimer;
+    private int _flushScheduled;
 
     public string SaveDirectory => _saveDir;
     public string HiddenVaultDirectory => _hiddenVaultDir;
@@ -66,7 +69,7 @@ public sealed class MeshStoreService
                 {
                     _meshData.HiddenVaultMode = value;
                     EnsureHiddenVaultAttributes();
-                    PersistMeshLocked();
+                    MarkDirtyLocked();
                 }
             }
         }
@@ -101,7 +104,67 @@ public sealed class MeshStoreService
 
         Directory.CreateDirectory(_appDataDir);
         Directory.CreateDirectory(_saveDir);
+        _flushTimer = new Timer(_ => Flush(), null, Timeout.Infinite, Timeout.Infinite);
         LoadFromDisk();
+    }
+
+    /// <summary>
+    /// PERF FIX (W-P2): the message store used to be serialised to disk inside the lock on
+    /// every single change. Changes now mark the store dirty and are flushed at most every
+    /// 1.5 s, with the file write done outside the lock.
+    /// </summary>
+    private void MarkDirtyLocked()
+    {
+        _dirty = true;
+        if (Interlocked.Exchange(ref _flushScheduled, 1) == 0)
+        {
+            _flushTimer.Change(1500, Timeout.Infinite);
+        }
+    }
+
+    /// <summary>Writes pending changes to disk now (also called on app exit).</summary>
+    public void Flush()
+    {
+        string? json = null;
+        lock (_sync)
+        {
+            Interlocked.Exchange(ref _flushScheduled, 0);
+            if (_dirty)
+            {
+                json = JsonSerializer.Serialize(_meshData, JsonOpts);
+                _dirty = false;
+            }
+        }
+        if (json == null) return;
+        lock (_fileWriteLock)
+        {
+            try
+            {
+                var tmp = _meshStorePath + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, _meshStorePath, overwrite: true);
+            }
+            catch
+            {
+                lock (_sync) { _dirty = true; }
+            }
+        }
+    }
+
+    private readonly object _fileWriteLock = new();
+
+    private void RebuildUidIndexLocked()
+    {
+        _byUid.Clear();
+        foreach (var m in _meshData.Messages)
+        {
+            if (!string.IsNullOrWhiteSpace(m.MsgUid)) _byUid[m.MsgUid] = m;
+        }
+    }
+
+    public int KnownHashCount
+    {
+        get { lock (_sync) return _hashData.HashToPath.Count; }
     }
 
     private void EnsureHiddenVaultAttributes()
@@ -137,9 +200,66 @@ public sealed class MeshStoreService
                     _meshData.Channels ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "General" };
                     _meshData.Messages ??= [];
                     if (!_meshData.Channels.Contains("General")) _meshData.Channels.Add("General");
+
+                    // Repair any duplicate MsgUids or cross-device colliding numeric Ids in existing store
+                    bool repaired = false;
+                    var seenUids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var deduped = new List<StoredMeshMessage>(_meshData.Messages.Count);
+                    foreach (var m in _meshData.Messages)
+                    {
+                        if (!string.IsNullOrWhiteSpace(m.MsgUid) && !seenUids.Add(m.MsgUid))
+                        {
+                            repaired = true;
+                            continue;
+                        }
+                        deduped.Add(m);
+                    }
+                    long maxId = Math.Max(_meshData.NextLocalId, deduped.Select(m => m.Id).DefaultIfEmpty(10_000).Max());
+                    var seenIds = new HashSet<long>();
+                    foreach (var m in deduped)
+                    {
+                        if (m.Id <= 0 || !seenIds.Add(m.Id))
+                        {
+                            m.Id = ++maxId;
+                            seenIds.Add(m.Id);
+                            repaired = true;
+                        }
+                        if (string.IsNullOrWhiteSpace(m.MsgUid))
+                        {
+                            m.MsgUid = $"local_{m.Id}_{m.Timestamp}";
+                            repaired = true;
+                        }
+                    }
+                    _meshData.Messages = deduped;
+                    if (maxId >= _meshData.NextLocalId)
+                    {
+                        _meshData.NextLocalId = maxId + 1;
+                        repaired = true;
+                    }
+                    if (repaired) PersistMeshLocked();
                 }
             }
             catch { _meshData = new MeshStoreData(); }
+            RebuildUidIndexLocked();
+
+            // FIX (W-L4): drop stale "path|size|mtime" entries so the index stops growing forever.
+            try
+            {
+                var stale = new List<string>();
+                foreach (var key in _hashData.PathStatToHash.Keys)
+                {
+                    var parts = key.Split('|');
+                    if (parts.Length < 3) { stale.Add(key); continue; }
+                    var path = string.Join('|', parts[..^2]);
+                    var fi = new FileInfo(path);
+                    if (!fi.Exists || BuildStatKey(fi.FullName, fi.Length, fi.LastWriteTimeUtc.Ticks) != key) stale.Add(key);
+                }
+                foreach (var k in stale) _hashData.PathStatToHash.Remove(k);
+                var deadPaths = _hashData.HashToPath.Where(kv => !File.Exists(kv.Value)).Select(kv => kv.Key).ToList();
+                foreach (var k in deadPaths) _hashData.HashToPath.Remove(k);
+                if (stale.Count > 0 || deadPaths.Count > 0) PersistHashesLocked();
+            }
+            catch { }
         }
     }
 
@@ -242,7 +362,13 @@ public sealed class MeshStoreService
         return !path.StartsWith(_saveDir, StringComparison.OrdinalIgnoreCase);
     }
 
-    public string? ResolveExistingFile(string? sha256, long expectedSize = -1)
+    /// <summary>
+    /// PERF FIX (W-P3): index-only lookup for the UI thread — never enumerates or hashes files.
+    /// </summary>
+    public string? ResolveIndexedFile(string? sha256, long expectedSize = -1)
+        => ResolveExistingFile(sha256, expectedSize, allowScan: false);
+
+    public string? ResolveExistingFile(string? sha256, long expectedSize = -1, bool allowScan = true)
     {
         var key = (sha256 ?? "").Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(key)) return null;
@@ -251,12 +377,27 @@ public sealed class MeshStoreService
         {
             if (_hashData.HashToPath.TryGetValue(key, out var p) && File.Exists(p))
             {
-                if (expectedSize <= 0 || new FileInfo(p).Length == expectedSize)
+                // SECURITY FIX (W-M3): the file must still be the exact version that was hashed
+                // (path + length + last-write time). An edited original is never served
+                // under its old hash.
+                var fi = new FileInfo(p);
+                var statKey = BuildStatKey(fi.FullName, fi.Length, fi.LastWriteTimeUtc.Ticks);
+                bool unchanged = _hashData.PathStatToHash.TryGetValue(statKey, out var statHash) &&
+                                 statHash.Equals(key, StringComparison.OrdinalIgnoreCase);
+                if (unchanged && (expectedSize <= 0 || fi.Length == expectedSize))
                     return p;
+                if (!unchanged)
+                {
+                    _hashData.HashToPath.Remove(key);
+                    PersistHashesLocked();
+                }
             }
         }
 
-        // Lazy scan Downloads\SanDen & .Vault for matching size files not yet indexed
+        // Lazy scan Downloads\SanDen & .Vault for matching size files not yet indexed.
+        // SECURITY/PERF FIX (A-M3 / W-P3): only size-filtered lookups may hash files; a remote
+        // "/api/files/has?sha256=<random>" can no longer make the PC hash a whole folder.
+        if (expectedSize <= 0 || !allowScan) return null;
         foreach (var dir in new[] { _saveDir, _hiddenVaultDir })
         {
             if (!Directory.Exists(dir)) continue;
@@ -292,7 +433,7 @@ public sealed class MeshStoreService
         lock (_sync)
         {
             if (_meshData.Channels.Add(channel.Trim()))
-                PersistMeshLocked();
+                MarkDirtyLocked();
         }
     }
 
@@ -310,39 +451,39 @@ public sealed class MeshStoreService
             StoredMeshMessage? match = null;
             if (!string.IsNullOrWhiteSpace(incoming.MsgUid))
             {
-                match = _meshData.Messages.FirstOrDefault(m =>
-                    !string.IsNullOrWhiteSpace(m.MsgUid) &&
-                    m.MsgUid.Equals(incoming.MsgUid, StringComparison.OrdinalIgnoreCase));
+                _byUid.TryGetValue(incoming.MsgUid, out match);
             }
-            match ??= _meshData.Messages.FirstOrDefault(m =>
-                m.Channel.Equals(incoming.Channel, StringComparison.OrdinalIgnoreCase) &&
-                m.Sender.Equals(incoming.Sender, StringComparison.OrdinalIgnoreCase) &&
-                Math.Abs(m.Timestamp - incoming.Timestamp) < 1500 &&
-                m.Type.Equals(incoming.Type, StringComparison.OrdinalIgnoreCase) &&
-                m.TextContent == incoming.TextContent &&
-                m.FileName == incoming.FileName);
+            if (match == null && string.IsNullOrWhiteSpace(incoming.MsgUid))
+            {
+                match = _meshData.Messages.FirstOrDefault(m =>
+                    m.Channel.Equals(incoming.Channel, StringComparison.OrdinalIgnoreCase) &&
+                    (m.TargetPeerId ?? "").Equals(incoming.TargetPeerId ?? "", StringComparison.OrdinalIgnoreCase) &&
+                    m.Sender.Equals(incoming.Sender, StringComparison.OrdinalIgnoreCase) &&
+                    Math.Abs(m.Timestamp - incoming.Timestamp) < 1500 &&
+                    m.Type.Equals(incoming.Type, StringComparison.OrdinalIgnoreCase) &&
+                    m.TextContent == incoming.TextContent &&
+                    m.FileName == incoming.FileName);
+            }
 
             if (match != null)
             {
+                bool changed = false;
                 if (string.IsNullOrEmpty(match.FileHash) && !string.IsNullOrEmpty(incoming.FileHash))
+                {
                     match.FileHash = incoming.FileHash;
+                    changed = true;
+                }
                 if (!string.IsNullOrWhiteSpace(sourcePeerId) && !match.SyncedPeers.Contains(sourcePeerId))
                 {
                     match.SyncedPeers.Add(sourcePeerId);
-                    _dirty = true;
+                    changed = true;
                 }
-                if (_dirty) PersistMeshLocked();
-                return match;
+                if (changed) MarkDirtyLocked();
+                return CloneSnapshotLocked(match);
             }
 
-            if (incoming.Id <= 0)
-            {
-                incoming.Id = ++_meshData.NextLocalId;
-            }
-            else if (incoming.Id >= _meshData.NextLocalId)
-            {
-                _meshData.NextLocalId = incoming.Id + 1;
-            }
+            // Always allocate a unique local monotonic Id so remote device Ids never collide
+            incoming.Id = ++_meshData.NextLocalId;
             if (string.IsNullOrWhiteSpace(incoming.MsgUid))
             {
                 incoming.MsgUid = $"local_{incoming.Id}_{incoming.Timestamp}";
@@ -353,12 +494,28 @@ public sealed class MeshStoreService
             }
 
             _meshData.Messages.Add(incoming);
+            _byUid[incoming.MsgUid] = incoming;
             if (_meshData.Messages.Count > 2500)
             {
                 _meshData.Messages.RemoveRange(0, _meshData.Messages.Count - 2500);
+                RebuildUidIndexLocked();
             }
-            PersistMeshLocked();
-            return incoming;
+            MarkDirtyLocked();
+            return CloneSnapshotLocked(incoming);
+        }
+    }
+
+    public void UpdateMessageFileHash(string msgUid, string fileHash)
+    {
+        if (string.IsNullOrWhiteSpace(msgUid) || string.IsNullOrWhiteSpace(fileHash)) return;
+        lock (_sync)
+        {
+            _byUid.TryGetValue(msgUid, out var match);
+            if (match != null && !fileHash.Equals(match.FileHash, StringComparison.OrdinalIgnoreCase))
+            {
+                match.FileHash = fileHash;
+                MarkDirtyLocked();
+            }
         }
     }
 
@@ -371,6 +528,19 @@ public sealed class MeshStoreService
                             (string.IsNullOrEmpty(m.TargetPeerId) ||
                              (!string.IsNullOrEmpty(requesterId) && m.TargetPeerId.Equals(requesterId, StringComparison.OrdinalIgnoreCase))))
                 .OrderBy(m => m.Timestamp)
+                .Select(CloneSnapshotLocked)
+                .ToList();
+        }
+    }
+
+    public List<StoredMeshMessage> GetLocalMessagesForChannel(string channel)
+    {
+        lock (_sync)
+        {
+            return _meshData.Messages
+                .Where(m => m.Channel.Equals(channel, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(m => m.Timestamp)
+                .Select(CloneSnapshotLocked)
                 .ToList();
         }
     }
@@ -384,20 +554,43 @@ public sealed class MeshStoreService
                             (string.IsNullOrEmpty(m.TargetPeerId) ||
                              (!string.IsNullOrEmpty(requesterId) && m.TargetPeerId.Equals(requesterId, StringComparison.OrdinalIgnoreCase))))
                 .OrderBy(m => m.Timestamp)
-                .Take(500)
+                .TakeLast(500)
+                .Select(CloneSnapshotLocked)
                 .ToList();
         }
     }
 
+    private static StoredMeshMessage CloneSnapshotLocked(StoredMeshMessage m) => new()
+    {
+        Id = m.Id,
+        MsgUid = m.MsgUid,
+        Channel = m.Channel,
+        Sender = m.Sender,
+        TargetPeerId = m.TargetPeerId,
+        Type = m.Type,
+        TextContent = m.TextContent,
+        FileName = m.FileName,
+        FileSize = m.FileSize,
+        FileHash = m.FileHash,
+        MimeType = m.MimeType,
+        Timestamp = m.Timestamp,
+        SyncedPeers = [.. m.SyncedPeers]
+    };
+
     public StoredMeshMessage? GetMessageById(long id)
     {
-        lock (_sync) return _meshData.Messages.FirstOrDefault(m => m.Id == id);
+        // FIX (W-L3): return a copy, never the live object that other threads mutate.
+        lock (_sync)
+        {
+            var m = _meshData.Messages.FirstOrDefault(x => x.Id == id);
+            return m == null ? null : CloneSnapshotLocked(m);
+        }
     }
 
     public StoredMeshMessage? GetMessageByUid(string msgUid)
     {
         if (string.IsNullOrWhiteSpace(msgUid)) return null;
-        lock (_sync) return _meshData.Messages.FirstOrDefault(m => m.MsgUid.Equals(msgUid, StringComparison.OrdinalIgnoreCase));
+        lock (_sync) return _byUid.TryGetValue(msgUid, out var m) ? CloneSnapshotLocked(m) : null;
     }
 
     public StoredMeshMessage? FindByFileHash(string sha256)

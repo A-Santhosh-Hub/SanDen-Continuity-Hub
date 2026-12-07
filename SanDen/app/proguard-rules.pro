@@ -97,3 +97,10 @@
 -keep class com.sanden.SanDenApp { *; }
 -keep class com.sanden.ui.MainActivity { *; }
 -keep class com.sanden.service.FileOperationService { *; }
+
+# ---- SECURITY FIX (A-M8): strip verbose/debug/info logging (peer IPs, file names) from release ----
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+}

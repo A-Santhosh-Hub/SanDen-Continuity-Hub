@@ -128,6 +128,8 @@ fun HomeScreen(
     var showSendTextDialog by remember { mutableStateOf(false) }
     var quickTextInput by remember { mutableStateOf("") }
     var showPairDialog by remember { mutableStateOf(false) }
+    val pairingViewModel: com.sanden.ui.settings.SettingsViewModel = androidx.hilt.navigation.compose.hiltViewModel()
+    val startPairingScan = com.sanden.ui.settings.rememberPairingQrScanner(pairingViewModel)
     var peerIpInput by remember { mutableStateOf("") }
     var showMoreSheet by remember { mutableStateOf(false) }
 
@@ -382,6 +384,22 @@ fun HomeScreen(
             title = { Text("Pair & Connect Device") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    // QR pairing: scan the code shown on the PC (Devices → Pairing key).
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            showPairDialog = false
+                            startPairingScan()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Scan pairing QR code")
+                    }
+                    Text(
+                        text = "Or connect to an already-paired device by IP:",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                     Text(
                         text = if (isHubRunning && serverUrl.isNotEmpty()) {
                             "Phone Hub URL:\n$serverUrl"

@@ -52,7 +52,6 @@ class FileObserverManager @Inject constructor() {
         private const val EVENT_MASK =
             FileObserver.CREATE or
             FileObserver.DELETE or
-            FileObserver.MODIFY or
             FileObserver.MOVED_FROM or
             FileObserver.MOVED_TO or
             FileObserver.CLOSE_WRITE
@@ -72,9 +71,11 @@ class FileObserverManager @Inject constructor() {
     val events: SharedFlow<FileChangeEvent> = _events.asSharedFlow()
 
     // Active observers
-    private val observers = mutableListOf<FileObserver>()
-    private var watching = false
-    private var rootPath: String? = null
+    // BUG FIX (A-B7): touched from FileObserver threads and callers -> thread-safe collections.
+    private val observers = java.util.concurrent.CopyOnWriteArrayList<FileObserver>()
+    private val watchedDirs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var watching = false
+    @Volatile private var rootPath: String? = null
 
     // Debounce state: path → pending emit job
     private val pendingEvents = mutableMapOf<String, Job>()
@@ -93,11 +94,9 @@ class FileObserverManager @Inject constructor() {
         watching = true
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startRecursiveObserver(path)
-            } else {
-                startLegacyObservers(File(path))
-            }
+            // BUG FIX (A-B1): FileObserver is never recursive (also not the File-based API 29+
+            // constructor), so sub-folders were not watched. One observer per directory now.
+            startLegacyObservers(File(path))
             Log.i(TAG, "Started watching: $path (${observers.size} observer(s))")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start watching: $path", e)
@@ -117,8 +116,11 @@ class FileObserverManager @Inject constructor() {
             }
         }
         observers.clear()
-        pendingEvents.values.forEach { it.cancel() }
-        pendingEvents.clear()
+        watchedDirs.clear()
+        synchronized(pendingEvents) {
+            pendingEvents.values.forEach { it.cancel() }
+            pendingEvents.clear()
+        }
         rootPath = null
         Log.i(TAG, "Stopped watching")
     }
@@ -126,24 +128,7 @@ class FileObserverManager @Inject constructor() {
     /** Whether the manager is currently watching a directory. */
     fun isWatching(): Boolean = watching
 
-    // ── API 29+ recursive observer ──────────────────────────────────────
-
-    private fun startRecursiveObserver(path: String) {
-        val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            object : FileObserver(File(path), EVENT_MASK) {
-                override fun onEvent(event: Int, relativePath: String?) {
-                    handleRawEvent(event, relativePath, path)
-                }
-            }
-        } else {
-            // Won't reach here, but keep the compiler happy
-            return
-        }
-        observer.startWatching()
-        observers.add(observer)
-    }
-
-    // ── Pre-API-29 per-directory observers ──────────────────────────────
+    // ── Per-directory observers ──────────────────────────────────────────
 
     private fun startLegacyObservers(root: File) {
         registerLegacyObserver(root)
@@ -168,9 +153,18 @@ class FileObserverManager @Inject constructor() {
     @Suppress("DEPRECATION")
     private fun registerLegacyObserver(dir: File) {
         val path = dir.absolutePath
-        val observer = object : FileObserver(path, EVENT_MASK) {
-            override fun onEvent(event: Int, relativePath: String?) {
-                handleRawEvent(event, relativePath, path)
+        if (!watchedDirs.add(path)) return
+        val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            object : FileObserver(dir, EVENT_MASK) {
+                override fun onEvent(event: Int, relativePath: String?) {
+                    handleRawEvent(event, relativePath, path)
+                }
+            }
+        } else {
+            object : FileObserver(path, EVENT_MASK) {
+                override fun onEvent(event: Int, relativePath: String?) {
+                    handleRawEvent(event, relativePath, path)
+                }
             }
         }
         observer.startWatching()
@@ -190,7 +184,6 @@ class FileObserverManager @Inject constructor() {
         val eventType = when (masked) {
             FileObserver.CREATE -> FileChangeEvent.EventType.CREATED
             FileObserver.DELETE -> FileChangeEvent.EventType.DELETED
-            FileObserver.MODIFY,
             FileObserver.CLOSE_WRITE -> FileChangeEvent.EventType.MODIFIED
             FileObserver.MOVED_FROM -> FileChangeEvent.EventType.MOVED_FROM
             FileObserver.MOVED_TO -> FileChangeEvent.EventType.MOVED_TO
@@ -199,11 +192,12 @@ class FileObserverManager @Inject constructor() {
 
         debounceAndEmit(fullPath, eventType)
 
-        // For legacy mode: if a new directory is created, add an observer for it
-        if (masked == FileObserver.CREATE && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        // New or moved-in directories get their own observers (whole subtree).
+        if (masked == FileObserver.CREATE || masked == FileObserver.MOVED_TO) {
             val file = File(fullPath)
             if (file.isDirectory && observers.size < MAX_OBSERVERS) {
                 registerLegacyObserver(file)
+                walkDirectories(file)
             }
         }
     }

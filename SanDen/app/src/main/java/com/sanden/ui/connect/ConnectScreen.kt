@@ -60,12 +60,15 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.FolderSpecial
+import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Laptop
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
@@ -75,10 +78,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -142,13 +147,18 @@ fun ConnectScreen(
     val serverUrl by viewModel.serverUrl.collectAsState()
     val connectedClients by viewModel.connectedClients.collectAsState()
     val discoveredPeers by viewModel.discoveredPeers.collectAsState()
+    val contactSummaries by viewModel.contactSummaries.collectAsState()
     val selectedTargetId by viewModel.selectedTargetId.collectAsState()
     val currentChannel by viewModel.currentChannel.collectAsState()
     val channels by viewModel.channels.collectAsState()
     val messages by viewModel.messages.collectAsState()
     val activeTransfers by viewModel.activeTransfers.collectAsState()
     val channelTransfers = remember(activeTransfers, currentChannel) {
-        activeTransfers.filter { it.channel == currentChannel }
+        activeTransfers.filter { it.channel.equals(currentChannel, ignoreCase = true) }
+    }
+    val totalUnread = remember(contactSummaries) { contactSummaries.sumOf { it.unreadCount } }
+    val activeContact = remember(contactSummaries, selectedTargetId) {
+        contactSummaries.firstOrNull { it.id == selectedTargetId.orEmpty() }
     }
 
     val textFieldState = rememberTextFieldState()
@@ -158,6 +168,8 @@ fun ConnectScreen(
     var newBranchName by remember { mutableStateOf("") }
     var showAddPeerDialog by remember { mutableStateOf(false) }
     var peerIpInput by remember { mutableStateOf("") }
+    var showContactsSheet by remember { mutableStateOf(false) }
+    var contactSearchQuery by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
     val uiScope = rememberCoroutineScope()
     val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
@@ -198,7 +210,9 @@ fun ConnectScreen(
     val mediaPlayer = remember { MediaPlayer() }
 
     DisposableEffect(Unit) {
+        viewModel.setChatScreenVisible(true)
         onDispose {
+            viewModel.setChatScreenVisible(false)
             runCatching {
                 if (mediaPlayer.isPlaying) mediaPlayer.stop()
                 mediaPlayer.release()
@@ -262,13 +276,15 @@ fun ConnectScreen(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            viewModel.sendFiles(uris)
+            pendingAttachments = (pendingAttachments + uris).distinct()
         }
     }
 
-    LaunchedEffect(messages.size, imeBottomPx) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.size - 1)
+    val lastMessageId = messages.lastOrNull()?.id ?: -1L
+    LaunchedEffect(messages.size, lastMessageId, channelTransfers.size, currentChannel, selectedTargetId, imeBottomPx) {
+        val totalItems = messages.size + channelTransfers.size
+        if (totalItems > 0) {
+            listState.animateScrollToItem(totalItems - 1)
         }
     }
 
@@ -370,6 +386,42 @@ fun ConnectScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
+                        Box {
+                            IconButton(
+                                onClick = {
+                                    contactSearchQuery = ""
+                                    showContactsSheet = true
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Forum,
+                                    contentDescription = "Contacts & Private Chats",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            if (totalUnread > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 3.dp, end = 3.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFFEF4444))
+                                        .padding(horizontal = 4.dp, vertical = 0.5.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = if (totalUnread > 99) "99+" else totalUnread.toString(),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                    )
+                                }
+                            }
+                        }
                         IconButton(
                             onClick = {
                                 viewModel.syncMeshNow()
@@ -408,86 +460,138 @@ fun ConnectScreen(
                     }
                 }
 
-                // Slim Device Target Row (All Group + Peers + Peer IP)
+                if (selectedTargetId != null && activeContact != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 2.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+                            .border(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                            .clickable { showContactsSheet = true }
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "Private 1-on-1 with ${activeContact.name} • Hidden from other devices",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "Switch",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        )
+                    }
+                }
+
+                // Slim WhatsApp-style Contacts Row (All Group + PC/Mobile Contacts + Unread Badges + Peer IP)
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 1.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    item {
-                        val allSelected = selectedTargetId == null
-                        Row(
-                            modifier = Modifier
-                                .height(24.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (allSelected) MaterialTheme.colorScheme.secondary
-                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
-                                )
-                                .border(
-                                    0.8.dp,
-                                    if (allSelected) MaterialTheme.colorScheme.secondary
-                                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
-                                    CircleShape
-                                )
-                                .clickable { viewModel.selectTargetPeer(null) }
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Group,
-                                contentDescription = null,
-                                tint = if (allSelected) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(11.dp)
-                            )
-                            Text(
-                                text = if (discoveredPeers.isEmpty()) "All (Scan…)" else "All Group (${discoveredPeers.size})",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (allSelected) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurface
-                                )
-                            )
+                    items(contactSummaries, key = { it.id.ifEmpty { "__GROUP__" } }) { contact ->
+                        val isGroup = contact.id.isEmpty()
+                        val isPicked = contact.id == selectedTargetId.orEmpty()
+                        val chipBg = when {
+                            isPicked && isGroup -> MaterialTheme.colorScheme.secondary
+                            isPicked -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
                         }
-                    }
+                        val chipBorder = when {
+                            isPicked && isGroup -> MaterialTheme.colorScheme.secondary
+                            isPicked -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)
+                        }
+                        val contentTint = when {
+                            isPicked && isGroup -> MaterialTheme.colorScheme.onSecondary
+                            isPicked -> MaterialTheme.colorScheme.onPrimary
+                            isGroup -> MaterialTheme.colorScheme.secondary
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                        val textColor = when {
+                            isPicked && isGroup -> MaterialTheme.colorScheme.onSecondary
+                            isPicked -> MaterialTheme.colorScheme.onPrimary
+                            else -> MaterialTheme.colorScheme.onSurface
+                        }
 
-                    items(discoveredPeers, key = { it.id }) { peer ->
-                        val isPicked = selectedTargetId == peer.id
                         Row(
                             modifier = Modifier
-                                .height(24.dp)
+                                .height(25.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    if (isPicked) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
-                                )
-                                .border(
-                                    0.8.dp,
-                                    if (isPicked) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
-                                    CircleShape
-                                )
-                                .clickable { viewModel.selectTargetPeer(peer.id) }
+                                .background(chipBg)
+                                .border(0.8.dp, chipBorder, CircleShape)
+                                .clickable { viewModel.openContactChat(contact.id.ifEmpty { null }) }
                                 .padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
-                                imageVector = if (peer.deviceType == "PC") Icons.Rounded.Laptop else Icons.Rounded.PhoneAndroid,
+                                imageVector = when (contact.deviceType) {
+                                    "GROUP" -> Icons.Rounded.Group
+                                    "PC", "WINDOWS" -> Icons.Rounded.Laptop
+                                    else -> Icons.Rounded.PhoneAndroid
+                                },
                                 contentDescription = null,
-                                tint = if (isPicked) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
+                                tint = contentTint,
                                 modifier = Modifier.size(11.dp)
                             )
+                            if (!isGroup) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (contact.isOnline) Color(0xFF22C55E) else Color(0xFF64748B))
+                                )
+                            }
                             Text(
-                                text = peer.name,
+                                text = if (isGroup) {
+                                    if (discoveredPeers.isEmpty()) "All Group (Scan…)" else "All Group (${discoveredPeers.size})"
+                                } else {
+                                    contact.name
+                                },
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     fontSize = 10.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (isPicked) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                                    fontWeight = if (isPicked || isGroup) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = textColor
                                 ),
                                 maxLines = 1
                             )
+                            if (contact.unreadCount > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(Color(0xFFEF4444))
+                                        .padding(horizontal = 4.dp, vertical = 0.5.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = if (contact.unreadCount > 99) "99+" else contact.unreadCount.toString(),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -535,7 +639,7 @@ fun ConnectScreen(
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     items(channels) { branch ->
-                        val selected = branch == currentChannel
+                        val selected = branch.equals(currentChannel, ignoreCase = true)
                         Row(
                             modifier = Modifier
                                 .height(24.dp)
@@ -614,44 +718,6 @@ fun ConnectScreen(
                     modifier = Modifier.padding(top = 2.dp)
                 )
 
-                val selectedPeerObj = remember(selectedTargetId, discoveredPeers) {
-                    selectedTargetId?.let { tid -> discoveredPeers.firstOrNull { it.id == tid } }
-                }
-                if (selectedPeerObj != null) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Private 1-on-1 with ${selectedPeerObj.name} • Hidden from Laptop & others",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "Group",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.secondary
-                            ),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable { viewModel.selectTargetPeer(null) }
-                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                        )
-                    }
-                }
-
                 // Live WhatsApp-style Rich Media Chat Stream + Top/Bottom Jump Buttons
                 Box(
                     modifier = Modifier
@@ -678,8 +744,8 @@ fun ConnectScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = if (selectedPeerObj != null)
-                                            "Private peer-to-peer chat with ${selectedPeerObj.name}.\nMessages & files sent here stay only between this phone and ${selectedPeerObj.name} (hidden from Laptop & other devices)."
+                                        text = if (selectedTargetId != null && activeContact != null)
+                                            "Private peer-to-peer chat with ${activeContact.name}.\nMessages & files sent here stay only between this phone and ${activeContact.name} (hidden from All Group & other devices)."
                                         else
                                             "Send messages, clipboard snippets, photos, videos, or audio between your Phone & PC.\nOpen SanDen-PC on your laptop — it connects automatically!",
                                         style = MaterialTheme.typography.bodyMedium.copy(
@@ -804,53 +870,139 @@ fun ConnectScreen(
                     }
                 }
 
-                // Pending Keyboard-Pasted Attachments Strip (Images / GIFs / Files)
+                // WhatsApp-style preview tray: pasted / picked images, videos, zip & any files wait here until Send
                 if (pendingAttachments.isNotEmpty()) {
-                    LazyRow(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                            .border(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                            .padding(10.dp)
                     ) {
-                        items(pendingAttachments) { uri ->
-                            Box(
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "${pendingAttachments.size} file${if (pendingAttachments.size == 1) "" else "s"} ready • add a caption, then tap Send",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "Clear",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.error
+                                ),
                                 modifier = Modifier
-                                    .size(64.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .border(
-                                        1.dp,
-                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
-                                        RoundedCornerShape(12.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { pendingAttachments = emptyList() }
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(pendingAttachments, key = { it.toString() }) { uri ->
+                                val info = remember(uri) { viewModel.describeUri(uri) }
+                                Column(modifier = Modifier.width(104.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(88.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color.Black.copy(alpha = 0.28f))
+                                            .border(
+                                                1.dp,
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                                RoundedCornerShape(12.dp)
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (info.isImage || info.isVideo) {
+                                            AsyncImage(
+                                                model = ImageRequest.Builder(context)
+                                                    .data(uri)
+                                                    .apply {
+                                                        if (info.isVideo) {
+                                                            decoderFactory(VideoFrameDecoder.Factory())
+                                                            videoFrameMillis(800L)
+                                                        }
+                                                    }
+                                                    .crossfade(true)
+                                                    .build(),
+                                                contentDescription = info.name,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            Text(
+                                                text = info.badge,
+                                                style = MaterialTheme.typography.titleSmall.copy(
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            )
+                                        }
+                                        if (info.isVideo) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(30.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color.Black.copy(alpha = 0.6f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.PlayArrow,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(4.dp)
+                                                .size(20.dp)
+                                                .clip(CircleShape)
+                                                .background(Color.Black.copy(alpha = 0.7f))
+                                                .clickable {
+                                                    pendingAttachments = pendingAttachments.filterNot { it == uri }
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Remove attachment",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = info.name,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 4.dp)
                                     )
-                            ) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
-                                        .data(uri)
-                                        .crossfade(true)
-                                        .build(),
-                                    contentDescription = "Pasted attachment",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(3.dp)
-                                        .size(18.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.7f))
-                                        .clickable {
-                                            pendingAttachments = pendingAttachments.filterNot { it == uri }
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Remove attachment",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(12.dp)
-                                    )
+                                    if (info.size >= 0) {
+                                        Text(
+                                            text = formatFileSize(info.size),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 9.5.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -877,12 +1029,19 @@ fun ConnectScreen(
                         ) {
                             IconButton(
                                 onClick = {
-                                    val sent = viewModel.sendClipboard()
-                                    Toast.makeText(
-                                        context,
-                                        if (sent) "Clipboard sent!" else "Clipboard is empty",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
+                                    uiScope.launch {
+                                        val staged = viewModel.stageClipboardUris()
+                                        if (staged.isNotEmpty()) {
+                                            pendingAttachments = (pendingAttachments + staged).distinct()
+                                        } else {
+                                            val sent = viewModel.sendClipboard()
+                                            Toast.makeText(
+                                                context,
+                                                if (sent) "Clipboard sent!" else "Clipboard is empty",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
                                 },
                                 modifier = Modifier.size(34.dp)
                             ) {
@@ -1046,6 +1205,219 @@ fun ConnectScreen(
                 }
             }
         )
+    }
+
+    if (showContactsSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val filteredContacts = remember(contactSummaries, contactSearchQuery) {
+            val q = contactSearchQuery.trim()
+            if (q.isEmpty()) contactSummaries
+            else contactSummaries.filter {
+                it.name.contains(q, ignoreCase = true) ||
+                    it.ip.contains(q, ignoreCase = true) ||
+                    it.deviceType.contains(q, ignoreCase = true)
+            }
+        }
+        ModalBottomSheet(
+            onDismissRequest = { showContactsSheet = false },
+            sheetState = sheetState
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Contacts & Private Chats",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = "${discoveredPeers.size} online device(s) • Isolated 1-on-1 threads",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            showContactsSheet = false
+                            peerIpInput = ""
+                            showAddPeerDialog = true
+                        }
+                    ) {
+                        Icon(Icons.Rounded.AddLink, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Pair IP", maxLines = 1, softWrap = false)
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = contactSearchQuery,
+                    onValueChange = { contactSearchQuery = it },
+                    placeholder = { Text("Search PCs, laptops, mobiles, or IP…") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(filteredContacts, key = { "sheet_${it.id.ifEmpty { "__GROUP__" }}" }) { contact ->
+                        val isGroup = contact.id.isEmpty()
+                        val isPicked = contact.id == selectedTargetId.orEmpty()
+                        val timeText = remember(contact.lastTimestamp) {
+                            if (contact.lastTimestamp <= 0L) ""
+                            else SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(contact.lastTimestamp))
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    if (isPicked) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                )
+                                .border(
+                                    width = if (isPicked) 1.2.dp else 0.7.dp,
+                                    color = if (isPicked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                .clickable {
+                                    viewModel.openContactChat(contact.id.ifEmpty { null })
+                                    showContactsSheet = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isGroup) MaterialTheme.colorScheme.secondary.copy(alpha = 0.20f)
+                                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = when (contact.deviceType) {
+                                        "GROUP" -> Icons.Rounded.Group
+                                        "PC", "WINDOWS" -> Icons.Rounded.Laptop
+                                        else -> Icons.Rounded.PhoneAndroid
+                                    },
+                                    contentDescription = null,
+                                    tint = if (isGroup) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                if (!isGroup) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(if (contact.isOnline) Color(0xFF22C55E) else Color(0xFF64748B))
+                                            .border(1.5.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = contact.name,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    Text(
+                                        text = when (contact.deviceType) {
+                                            "GROUP" -> "BROADCAST"
+                                            "PC", "WINDOWS" -> "PC / LAPTOP"
+                                            else -> "MOBILE"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isGroup) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                                        ),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                                Text(
+                                    text = contact.lastPreview,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (contact.isOnline) "Online • ${contact.ip}" else contact.ip,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        color = if (contact.isOnline) Color(0xFF22C55E) else MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    maxLines = 1
+                                )
+                            }
+                            Column(
+                                horizontalAlignment = Alignment.End,
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (timeText.isNotEmpty()) {
+                                    Text(
+                                        text = timeText,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 10.sp,
+                                            color = if (contact.unreadCount > 0) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    )
+                                }
+                                if (contact.unreadCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(Color(0xFFEF4444))
+                                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = if (contact.unreadCount > 99) "99+" else contact.unreadCount.toString(),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+        }
     }
 }
 

@@ -23,11 +23,11 @@
 
     <!-- ── Onboarding ─────────────────────────────────────────────────── -->
     <string name="onboarding_welcome_title">Welcome to SanDen</string>
-    <string name="onboarding_welcome_desc">A secure vault for your private files. Import, organize, and protect what matters most.</string>
+    <string name="onboarding_welcome_desc">A private vault for your files. Import, organize, and keep them out of your gallery and media apps.</string>
     <string name="onboarding_storage_title">Choose Storage Mode</string>
     <string name="onboarding_storage_desc">Pick how SanDen stores your files — in a private vault or a drop folder you can browse from any file manager.</string>
     <string name="onboarding_permissions_title">Grant Permissions</string>
-    <string name="onboarding_permissions_desc">SanDen needs storage access to import and manage your files securely.</string>
+    <string name="onboarding_permissions_desc">SanDen needs storage access to import and manage your files.</string>
     <string name="onboarding_ready_title">You\'re All Set!</string>
     <string name="onboarding_ready_desc">Start importing files into your vault. Drop files into the SanDen folder or use the import button.</string>
     <string name="onboarding_get_started">Get Started</string>

@@ -174,6 +174,51 @@ object SafeFileOperations {
     }
 
     /**
+     * SECURITY FIX (A-C3): turns any untrusted name (share-intent DISPLAY_NAME, network
+     * X-File-Name header, rename/new-folder input) into a single safe path segment:
+     * last segment only, no separators / reserved / control characters, never "." or "..",
+     * at most 200 characters. Returns [fallback] when nothing usable is left.
+     */
+    fun sanitizeFileName(raw: String?, fallback: String = "file_${System.currentTimeMillis()}"): String {
+        var name = raw.orEmpty().replace('\\', '/')
+        name = name.substringAfterLast('/')
+        name = buildString(name.length) {
+            for (ch in name) {
+                append(if (ch.code < 32 || ch.code == 127 || ch in "<>:\"|?*") '_' else ch)
+            }
+        }.trim().trimEnd('.', ' ')
+        if (name.length > 200) {
+            val ext = name.substringAfterLast('.', "").take(20)
+            val dotExt = if (ext.isNotEmpty()) ".$ext" else ""
+            name = name.take(200 - dotExt.length) + dotExt
+        }
+        if (name.isBlank() || name == "." || name == "..") return fallback
+        return name
+    }
+
+    /** True when [child] resolves (canonically, following symlinks) to [root] or below it. */
+    fun isInsideDirectory(child: File, root: File): Boolean {
+        return try {
+            val c = child.canonicalPath
+            val r = root.canonicalPath
+            c == r || c.startsWith(r + File.separator)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Resolves [destFolder] (absolute or relative) against [baseDir] and refuses anything
+     * that escapes [baseDir] (A-C3: absolute paths and "../" were accepted before).
+     */
+    fun resolveDestDirInside(baseDir: File, destFolder: String): File {
+        if (destFolder.isBlank()) return baseDir
+        val candidate = File(destFolder).let { if (it.isAbsolute) it else File(baseDir, destFolder) }
+        require(isInsideDirectory(candidate, baseDir)) { "Destination is outside the vault" }
+        return candidate
+    }
+
+    /**
      * Returns available free space in bytes at the given [path].
      */
     fun getAvailableSpace(path: File): Long {

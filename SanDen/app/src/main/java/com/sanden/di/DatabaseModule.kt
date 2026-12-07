@@ -35,6 +35,16 @@ object DatabaseModule {
         }
     }
 
+    /** PERF FIX (A-P6): indexes for hash / timestamp / channel lookups. */
+    private val MIGRATION_5_6 = object : Migration(5, 6) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_sync_messages_fileHash ON sync_messages(fileHash)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_sync_messages_timestamp ON sync_messages(timestamp)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_sync_messages_channel ON sync_messages(channel)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_vault_files_sha256 ON vault_files(sha256)")
+        }
+    }
+
     @Provides
     @Singleton
     fun provideSanDenDatabase(
@@ -45,8 +55,12 @@ object DatabaseModule {
             SanDenDatabase::class.java,
             DATABASE_NAME
         )
-            .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
-            .fallbackToDestructiveMigration()
+            .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+            // BUG FIX (A-L2): a future version bump without a migration used to silently wipe
+            // all chat history and the vault index. Only the very old v1/v2 schemas (no
+            // migration exists for them) and downgrades are still rebuilt.
+            .fallbackToDestructiveMigrationFrom(1, 2)
+            .fallbackToDestructiveMigrationOnDowngrade()
             .build()
     }
 

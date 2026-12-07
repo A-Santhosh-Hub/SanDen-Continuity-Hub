@@ -6,7 +6,13 @@ import androidx.room.PrimaryKey
 
 @Entity(
     tableName = "sync_messages",
-    indices = [Index(value = ["msgUid"])]
+    // PERF FIX (A-P6): lookups by file hash and timestamp-ordered sync pulls are indexed.
+    indices = [
+        Index(value = ["msgUid"]),
+        Index(value = ["fileHash"]),
+        Index(value = ["timestamp"]),
+        Index(value = ["channel"])
+    ]
 )
 data class SyncMessageEntity(
     @PrimaryKey(autoGenerate = true)

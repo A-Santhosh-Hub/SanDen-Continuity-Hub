@@ -63,9 +63,10 @@ fun VideoPlayerScreen(
         return
     }
 
-    val exoPlayer = remember(currentFile?.path) {
+    val currentPath = currentFile?.path.orEmpty()
+    val exoPlayer = remember(currentPath) {
         ExoPlayer.Builder(context).build().apply {
-            val mediaItem = MediaItem.fromUri(Uri.fromFile(File(currentFile!!.path)))
+            val mediaItem = MediaItem.fromUri(Uri.fromFile(File(currentPath)))
             setMediaItem(mediaItem)
             prepare()
             playWhenReady = true

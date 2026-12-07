@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -43,11 +44,18 @@ public sealed partial class ContinuityHubService : IDisposable
     private ClientWebSocket? _ws;
     private string _wsConnectedUrl = "";
     private readonly SemaphoreSlim _wsLock = new(1, 1);
+    private Func<string>? _getActiveBaseUrl;
+    private Func<string>? _getActiveChannel;
+    private readonly HashSet<string> _notifiedMsgUids = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _notifyLock = new();
+    private long _lastNetworkWakeTick;
 
     public event Action<PeerDevice>? PeerDiscoveredOrUpdated;
+    public event Action<string>? PeerRemoved;
     public event Action<List<string>>? ChannelsUpdated;
     public event Action<List<SyncMessageViewModel>>? MessagesFetched;
     public event Action<SyncMessageViewModel>? LiveMessagePushed;
+    public event Action<SyncMessageViewModel>? IncomingNotificationRequested;
     public event Action<List<VaultFileItem>>? VaultFilesFetched;
     public event Action<string, bool>? ToastRequested;
 
@@ -60,42 +68,110 @@ public sealed partial class ContinuityHubService : IDisposable
         var handler = new SocketsHttpHandler
         {
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            ConnectTimeout = TimeSpan.FromSeconds(3.5)
+            ConnectTimeout = TimeSpan.FromSeconds(3.5),
+            AllowAutoRedirect = false // never follow a peer's redirect to another host (SSRF)
         };
-        _http = new HttpClient(handler)
+        // SECURITY FIX (W-H1): the key is no longer a default header sent to every URL.
+        // Requests are HMAC-signed only for peers that proved they hold the pairing key.
+        _http = new HttpClient(new PeerSigningHandler(handler, IsVerifiedPeerUri))
         {
             Timeout = TimeSpan.FromMinutes(15)
         };
-        var key = GetConfiguredPasskey();
-        if (!string.IsNullOrEmpty(key))
+        _ = PairingAuth.GetKey(); // generate on first run
+        // FIX (W-B2): a key change takes effect immediately; every peer must re-prove it.
+        PairingAuth.KeyChanged += () =>
         {
-            _http.DefaultRequestHeaders.TryAddWithoutValidation("X-SanDen-Key", key);
-        }
+            _verifiedAuthorities.Clear();
+            TriggerNetworkWakeSync();
+        };
     }
 
-    private static string GetConfiguredPasskey()
+    private readonly ConcurrentDictionary<string, byte> _verifiedAuthorities = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _keyMismatchToastTicks = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string AuthorityOf(Uri uri) => $"{uri.Host}:{uri.Port}";
+
+    private bool IsVerifiedPeerUri(Uri uri) => _verifiedAuthorities.ContainsKey(AuthorityOf(uri));
+
+    /// <summary>Current pairing key formatted for display in the Devices screen.</summary>
+    public string PairingKeyForDisplay => PairingAuth.FormatForDisplay(PairingAuth.GetKey());
+
+    public bool TrySetPairingKey(string raw) => PairingAuth.SetKey(raw);
+
+    /// <summary>QR pairing payload: key + this PC's current LAN address + port.</summary>
+    public string PairingQrPayload()
     {
-        var envKey = Environment.GetEnvironmentVariable("SANDEN_PASSKEY")?.Trim();
-        if (!string.IsNullOrEmpty(envKey)) return envKey;
-        try
-        {
-            var keyFile = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "SanDen",
-                "passkey.txt");
-            if (File.Exists(keyFile)) return File.ReadAllText(keyFile).Trim();
-        }
-        catch { }
-        return "";
+        var ip = GetActiveLocalIPv4Addresses().FirstOrDefault()?.ToString() ?? "";
+        var port = LocalHttpPort > 0 ? LocalHttpPort : DefaultPort;
+        return PairingQr.BuildPayload(PairingAuth.GetKey(), ip, port, PcName);
     }
 
     public void StartBackgroundEngine(Func<string> getActiveBaseUrl, Func<string> getActiveChannel)
     {
+        _getActiveBaseUrl = getActiveBaseUrl;
+        _getActiveChannel = getActiveChannel;
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+        NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         _ = Task.Run(() => RunEmbeddedMeshServerAsync(_cts.Token));
         _ = Task.Run(() => RunUdpDiscoveryListenerAsync(_cts.Token));
         _ = Task.Run(() => RunPcAnnounceLoopAsync(getActiveBaseUrl, _cts.Token));
         _ = Task.Run(() => RunSyncAndWebSocketSupervisorAsync(getActiveBaseUrl, getActiveChannel, _cts.Token));
         _ = Task.Run(() => RunAutoDiscoveryAssistAsync(getActiveBaseUrl, _cts.Token));
+    }
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        if (e.IsAvailable) TriggerNetworkWakeSync();
+    }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        TriggerNetworkWakeSync();
+    }
+
+    public void TriggerNetworkWakeSync()
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastNetworkWakeTick < 2000) return;
+        _lastNetworkWakeTick = now;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(1200, _cts.Token).ConfigureAwait(false);
+                var localIp = GetActiveLocalIPv4Addresses().FirstOrDefault()?.ToString() ?? "";
+                if (LocalHttpPort > 0 && !string.IsNullOrEmpty(localIp))
+                {
+                    LocalPeerUrl = $"http://{localIp}:{LocalHttpPort}";
+                }
+                await ProbeArpNeighborsAsync(_cts.Token).ConfigureAwait(false);
+                await GossipPeersFromMeshAsync(_cts.Token).ConfigureAwait(false);
+                await ProbeLocalSubnetsAsync(_cts.Token).ConfigureAwait(false);
+                var ch = _getActiveChannel?.Invoke() ?? "General";
+                await SyncAllPeersOnceAsync(ch, manualTrigger: false, _cts.Token).ConfigureAwait(false);
+            }
+            catch { }
+        }, _cts.Token);
+    }
+
+    internal void TryRaiseIncomingNotification(StoredMeshMessage stored, bool existedBefore)
+    {
+        if (existedBefore) return;
+        if (string.IsNullOrWhiteSpace(stored.Sender) ||
+            stored.Sender.Equals("LAPTOP", StringComparison.OrdinalIgnoreCase) ||
+            stored.Sender.Equals("SELF", StringComparison.OrdinalIgnoreCase) ||
+            stored.Sender.Equals(PcName, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+        var uid = string.IsNullOrWhiteSpace(stored.MsgUid) ? $"id_{stored.Id}_{stored.Timestamp}" : stored.MsgUid;
+        lock (_notifyLock)
+        {
+            if (!_notifiedMsgUids.Add(uid)) return;
+            if (_notifiedMsgUids.Count > 1000) _notifiedMsgUids.Clear();
+        }
+        IncomingNotificationRequested?.Invoke(ToViewModel(stored));
     }
 
     public static string NormalizeUrl(string raw)
@@ -111,7 +187,7 @@ public sealed partial class ContinuityHubService : IDisposable
              uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) &&
             uri.HostNameType != UriHostNameType.Unknown)
         {
-            var port = uri.IsDefaultPort ? DefaultPort : uri.Port;
+            var port = (uri.IsDefaultPort || uri.Port <= 0) ? DefaultPort : uri.Port;
             return $"{uri.Scheme}://{uri.Host}:{port}";
         }
         return "";
@@ -130,7 +206,7 @@ public sealed partial class ContinuityHubService : IDisposable
         {
             if (File.Exists(LastPeerCacheFile))
             {
-                var cachedUrl = (await File.ReadAllTextAsync(LastPeerCacheFile, ct).ConfigureAwait(false)).Trim();
+                var cachedUrl = NormalizeUrl(await File.ReadAllTextAsync(LastPeerCacheFile, ct).ConfigureAwait(false));
                 if (!string.IsNullOrEmpty(cachedUrl))
                 {
                     _ = ProbeDeviceInfoAsync(cachedUrl, cachedUrl.Contains("127.0.0.1"), ct);
@@ -139,25 +215,55 @@ public sealed partial class ContinuityHubService : IDisposable
         }
         catch { }
 
-        // 2) Immediately probe active ARP neighbor cache entries on port 54321 (< 100ms on Wi-Fi)
+        // 2) Immediately probe active ARP neighbor cache entries & ADB bridge
         _ = Task.Run(() => ProbeArpNeighborsAsync(ct), ct);
-
-        // 3) Run ADB hint/bridge check concurrently so it never blocks Wi-Fi subnet discovery
         _ = Task.Run(() => TryDiscoverViaAdbHintOrBridgeAsync(silent: true, ct), ct);
 
-        // 4) Wait 350ms for UDP / ARP / cache hit; if still not found, run fast non-blocking /24 sweep
+        // 3) Wait briefly for UDP / ARP / cache hit, then ALWAYS run full /24 sweep so peers 1..5 are all found
         await Task.Delay(350, ct).ConfigureAwait(false);
-        if (!string.IsNullOrEmpty(getActiveBaseUrl())) return;
-
         await ProbeLocalSubnetsAsync(ct).ConfigureAwait(false);
+        await GossipPeersFromMeshAsync(ct).ConfigureAwait(false);
+
+        // 4) Continuous self-healing discovery, gossip & stale-peer health loop
+        int cycle = 0;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(8000, ct).ConfigureAwait(false);
+                cycle++;
+
+                await GossipPeersFromMeshAsync(ct).ConfigureAwait(false);
+                await ProbeArpNeighborsAsync(ct).ConfigureAwait(false);
+                await CheckStalePeersAsync(ct).ConfigureAwait(false);
+
+                // PERF FIX (W-P1): ADB every ~32 s (was 16 s), full /24 sweep every ~2 min (was 40 s).
+                // A network change still triggers an immediate sweep via TriggerNetworkWakeSync().
+                if (cycle % 4 == 0)
+                {
+                    await TryDiscoverViaAdbHintOrBridgeAsync(silent: true, ct).ConfigureAwait(false);
+                }
+                if (cycle % 15 == 0)
+                {
+                    await ProbeLocalSubnetsAsync(ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch { }
+        }
     }
 
     private async Task ProbeArpNeighborsAsync(CancellationToken ct)
     {
         try
         {
-            var arpOut = await RunProcessOutputAsync("arp.exe", "-a", 1500, ct).ConfigureAwait(false);
-            var ips = new HashSet<string>();
+            // SECURITY FIX (W-M5): absolute System32 path, no search-order hijack.
+            var arpExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "arp.exe");
+            var arpOut = await RunProcessOutputAsync(arpExe, ["-a"], 1500, ct).ConfigureAwait(false);
+            var ips = new HashSet<string>(StringComparer.Ordinal);
             foreach (var line in arpOut.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
             {
                 var parts = line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -169,24 +275,28 @@ public sealed partial class ContinuityHubService : IDisposable
                 }
             }
 
-            var tasks = ips.Select(ip => FastProbeHostAsync(ip, 500, ct));
+            var tasks = ips.Select(ip => FastProbeHostPortAsync(ip, DefaultPort, 500, ct));
             await Task.WhenAll(tasks).ConfigureAwait(false);
         }
         catch { }
     }
 
-    private async Task FastProbeHostAsync(string candidateIp, int timeoutMs, CancellationToken ct)
+    private Task FastProbeHostAsync(string candidateIp, int timeoutMs, CancellationToken ct)
+        => FastProbeHostPortAsync(candidateIp, DefaultPort, timeoutMs, ct);
+
+    private async Task FastProbeHostPortAsync(string candidateIp, int port, int timeoutMs, CancellationToken ct)
     {
+        if (port == LocalHttpPort && IsLocalMachineIp(candidateIp)) return;
         Socket? sock = null;
         try
         {
             sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-            var connectTask = sock.ConnectAsync(candidateIp, DefaultPort);
+            var connectTask = sock.ConnectAsync(candidateIp, port);
             var completed = await Task.WhenAny(connectTask, Task.Delay(timeoutMs, ct)).ConfigureAwait(false);
             if (completed == connectTask && sock.Connected)
             {
                 try { sock.Close(); } catch { }
-                await ProbeDeviceInfoAsync($"http://{candidateIp}:{DefaultPort}", isUsb: false, ct).ConfigureAwait(false);
+                await ProbeDeviceInfoAsync($"http://{candidateIp}:{port}", isUsb: candidateIp == "127.0.0.1" && port >= 54400, ct).ConfigureAwait(false);
             }
         }
         catch { }
@@ -197,16 +307,36 @@ public sealed partial class ContinuityHubService : IDisposable
         }
     }
 
+    private static bool IsLocalMachineIp(string ip)
+    {
+        if (ip == "127.0.0.1" || ip == "localhost") return true;
+        return GetActiveLocalIPv4Addresses().Any(a => a.ToString().Equals(ip, StringComparison.Ordinal));
+    }
+
     public async Task ProbeLocalSubnetsAsync(CancellationToken ct = default)
     {
         try
         {
-            var localIps = GetActiveLocalIPv4Addresses();
+            int[] altPorts = [DefaultPort, 54323, 54324, 54325];
+            var localIps = GetActiveLocalIPv4Addresses().Take(2).ToList();
+            var altTasks = new List<Task>();
+            foreach (var p in altPorts)
+            {
+                altTasks.Add(FastProbeHostPortAsync("127.0.0.1", p, 350, ct));
+                foreach (var lip in localIps)
+                {
+                    altTasks.Add(FastProbeHostPortAsync(lip.ToString(), p, 350, ct));
+                }
+            }
+            _ = Task.WhenAll(altTasks);
+
+            var scannedPrefixes = new HashSet<string>(StringComparer.Ordinal);
             foreach (var localIp in localIps)
             {
                 var bytes = localIp.GetAddressBytes();
                 if (bytes.Length != 4) continue;
                 var prefix = $"{bytes[0]}.{bytes[1]}.{bytes[2]}.";
+                if (!scannedPrefixes.Add(prefix)) continue;
 
                 using var sem = new SemaphoreSlim(128);
                 var tasks = new List<Task>(254);
@@ -219,7 +349,7 @@ public sealed partial class ContinuityHubService : IDisposable
                         await sem.WaitAsync(ct).ConfigureAwait(false);
                         try
                         {
-                            await FastProbeHostAsync(candidateIp, 450, ct).ConfigureAwait(false);
+                            await FastProbeHostPortAsync(candidateIp, DefaultPort, 450, ct).ConfigureAwait(false);
                         }
                         finally
                         {
@@ -247,13 +377,15 @@ public sealed partial class ContinuityHubService : IDisposable
 
         try
         {
-            var devicesOut = await RunProcessOutputAsync(adb, "devices", 3500, ct).ConfigureAwait(false);
+            var devicesOut = await RunProcessOutputAsync(adb, ["devices"], 3500, ct).ConfigureAwait(false);
+            // SECURITY FIX (W-M5): a crafted USB serial cannot inject extra adb arguments.
             var serials = devicesOut
                 .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
                 .Skip(1)
                 .Where(l => l.Contains("\tdevice"))
                 .Select(l => l.Split('\t')[0].Trim())
-                .Where(s => !string.IsNullOrEmpty(s))
+                .Where(s => !string.IsNullOrEmpty(s) && s.Length <= 128 &&
+                            s.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '.' or ':' or '-' or '_'))
                 .ToList();
 
             if (serials.Count == 0)
@@ -270,7 +402,7 @@ public sealed partial class ContinuityHubService : IDisposable
                 // First check if the USB-connected phone is also reachable directly via Wi-Fi IP (gives true Wi-Fi IP!)
                 if (silent)
                 {
-                    var routeOut = await RunProcessOutputAsync(adb, $"-s {ser} shell ip -4 addr show wlan0", 2000, ct).ConfigureAwait(false);
+                    var routeOut = await RunProcessOutputAsync(adb, ["-s", ser, "shell", "ip", "-4", "addr", "show", "wlan0"], 2000, ct).ConfigureAwait(false);
                     var wifiIp = ExtractInetIPv4(routeOut);
                     if (!string.IsNullOrEmpty(wifiIp))
                     {
@@ -285,7 +417,8 @@ public sealed partial class ContinuityHubService : IDisposable
 
                 // Set up ADB TCP port forward bridge on dedicated USB range (never collide with local PC MeshServer on 54321)
                 int localPort = 54400 + i;
-                await RunProcessOutputAsync(adb, $"-s {ser} forward tcp:{localPort} tcp:{DefaultPort}", 3000, ct).ConfigureAwait(false);
+                // FIX (W-L2): replace (not stack) the forward rule for this port.
+                await RunProcessOutputAsync(adb, ["-s", ser, "forward", $"tcp:{localPort}", $"tcp:{DefaultPort}"], 3000, ct).ConfigureAwait(false);
                 var usbUrl = $"http://127.0.0.1:{localPort}";
                 var peer = await ProbeDeviceInfoAsync(usbUrl, isUsb: true, ct).ConfigureAwait(false);
                 if (peer != null)
@@ -330,22 +463,46 @@ public sealed partial class ContinuityHubService : IDisposable
     public async Task<PeerDevice?> ProbeDeviceInfoAsync(string rawUrl, bool isUsb = false, CancellationToken ct = default)
     {
         var baseUrl = NormalizeUrl(rawUrl);
-        if (string.IsNullOrEmpty(baseUrl)) return null;
+        if (string.IsNullOrEmpty(baseUrl) || IsSelfUrl(baseUrl)) return null;
+        // SECURITY FIX (A-H1/W-H1): never contact host names or public Internet addresses.
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var probeUri) ||
+            probeUri.Scheme != Uri.UriSchemeHttp ||
+            !PairingAuth.IsAllowedPeerHost(probeUri.Host))
+        {
+            return null;
+        }
 
         try
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(2500);
-            using var resp = await _http.GetAsync($"{baseUrl}/api/info", timeoutCts.Token).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return null;
+            var challenge = PairingAuth.NewChallenge();
+            using var resp = await _http.GetAsync($"{baseUrl}/api/info?challenge={challenge}", timeoutCts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                MarkPeerFailureByUrl(baseUrl);
+                return null;
+            }
 
             var json = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+            if (json.Length > 64_000) return null;
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
             var uri = new Uri(baseUrl);
-            var devId = root.TryGetProperty("deviceId", out var idEl) ? idEl.GetString() ?? baseUrl : baseUrl;
+            var devId = root.TryGetProperty("deviceId", out var idEl) ? idEl.GetString() ?? "" : "";
+            if (string.IsNullOrWhiteSpace(devId) || devId.Length > 128) return null;
             if (devId.Equals(PcId, StringComparison.OrdinalIgnoreCase)) return null;
+
+            // SECURITY FIX (A-H2/W-H2): the peer must prove it holds the same pairing key.
+            var proof = root.TryGetProperty("proof", out var prEl) ? prEl.GetString() : null;
+            if (!PairingAuth.VerifyProof(challenge, devId, proof))
+            {
+                _verifiedAuthorities.TryRemove(AuthorityOf(uri), out _);
+                ReportKeyMismatch(baseUrl, root);
+                return null;
+            }
+            _verifiedAuthorities[AuthorityOf(uri)] = 1;
             var devType = root.TryGetProperty("deviceType", out var dtEl) ? dtEl.GetString() ?? "ANDROID" : "ANDROID";
             var devName = root.TryGetProperty("deviceName", out var nmEl) ? nmEl.GetString() ?? (devType == "PC" ? "Windows PC" : "Android Phone") : "Android Phone";
             var reportedUrl = root.TryGetProperty("url", out var urlEl) ? urlEl.GetString() ?? "" : "";
@@ -358,21 +515,31 @@ public sealed partial class ContinuityHubService : IDisposable
                 displayPort = repUri.Port;
             }
 
+            // Prefer direct LAN URL when the peer is already reachable on Wi-Fi so other mesh nodes can reach it too
+            var effectiveUrl = baseUrl;
+            bool effectiveUsb = isUsb || uri.Host == "127.0.0.1";
+            if (effectiveUsb && _knownPeers.TryGetValue(devId, out var prevPeer) && !prevPeer.IsUsb && (DateTime.UtcNow - prevPeer.LastSeen).TotalSeconds < 20)
+            {
+                effectiveUrl = prevPeer.Url;
+                effectiveUsb = false;
+            }
+
             var peer = new PeerDevice
             {
                 Id = devId,
                 Name = devName,
                 Ip = displayIp,
                 Port = displayPort,
-                Url = baseUrl,
+                Url = effectiveUrl,
                 DeviceType = devType,
-                IsUsb = isUsb || uri.Host == "127.0.0.1",
+                IsUsb = effectiveUsb,
                 BatteryPct = root.TryGetProperty("batteryPct", out var bEl) && bEl.TryGetInt32(out var bp) ? bp : -1,
                 VaultUsedBytes = root.TryGetProperty("vaultUsedBytes", out var vuEl) && vuEl.TryGetInt64(out var vu) ? vu : 0L,
                 VaultFileCount = root.TryGetProperty("vaultFileCount", out var vcEl) && vcEl.TryGetInt32(out var vc) ? vc : 0,
                 StorageTotalBytes = root.TryGetProperty("storageTotalBytes", out var stEl) && stEl.TryGetInt64(out var st) ? st : 0L,
                 StorageFreeBytes = root.TryGetProperty("storageFreeBytes", out var sfEl) && sfEl.TryGetInt64(out var sf) ? sf : 0L,
-                LastSeen = DateTime.UtcNow
+                LastSeen = DateTime.UtcNow,
+                ConsecutiveFailures = 0
             };
 
             _knownPeers[peer.Id] = peer;
@@ -382,7 +549,7 @@ public sealed partial class ContinuityHubService : IDisposable
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(LastPeerCacheFile)!);
-                    File.WriteAllText(LastPeerCacheFile, baseUrl);
+                    File.WriteAllText(LastPeerCacheFile, effectiveUrl);
                 }
                 catch { }
             }
@@ -392,122 +559,324 @@ public sealed partial class ContinuityHubService : IDisposable
         }
         catch
         {
+            MarkPeerFailureByUrl(baseUrl);
             return null;
         }
     }
 
-    private async Task RunUdpDiscoveryListenerAsync(CancellationToken ct)
+    private void ReportKeyMismatch(string baseUrl, JsonElement root)
     {
-        Socket? sock = null;
-        try
+        // Only tell the user about real SanDen devices, at most once a minute per address.
+        if (!root.TryGetProperty("deviceType", out _)) return;
+        long now = Environment.TickCount64;
+        var last = _keyMismatchToastTicks.GetOrAdd(baseUrl, 0);
+        if (last != 0 && now - last < 60_000) return;
+        _keyMismatchToastTicks[baseUrl] = now;
+        var name = root.TryGetProperty("deviceName", out var nEl) ? nEl.GetString() ?? baseUrl : baseUrl;
+        ToastRequested?.Invoke($"Found \"{name}\" but its pairing key is different. Copy the phone's pairing key into Devices → Pairing key.", true);
+    }
+
+    private bool IsSelfUrl(string rawUrl)
+    {
+        if (LocalHttpPort <= 0) return false;
+        var norm = NormalizeUrl(rawUrl);
+        if (string.IsNullOrEmpty(norm)) return false;
+        if (!Uri.TryCreate(norm, UriKind.Absolute, out var uri)) return false;
+        return uri.Port == LocalHttpPort && IsLocalMachineIp(uri.Host);
+    }
+
+    private void MarkPeerFailureByUrl(string rawUrl, int immediateRemoveThreshold = 3)
+    {
+        var norm = NormalizeUrl(rawUrl);
+        if (string.IsNullOrEmpty(norm)) return;
+
+        var matching = _knownPeers.Values
+            .Where(p => p.Url.Equals(norm, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        foreach (var peer in matching)
         {
-            sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-            sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            sock.EnableBroadcast = true;
-            sock.Bind(new IPEndPoint(IPAddress.Any, DiscoveryUdpPort));
-
-            var buffer = new byte[8192];
-            EndPoint remoteEp = new IPEndPoint(IPAddress.Any, 0);
-
-            while (!ct.IsCancellationRequested)
+            peer.ConsecutiveFailures++;
+            double ageSec = (DateTime.UtcNow - peer.LastSeen).TotalSeconds;
+            if (peer.ConsecutiveFailures >= immediateRemoveThreshold || (peer.ConsecutiveFailures >= 2 && ageSec >= 8))
             {
-                var res = await sock.ReceiveFromAsync(buffer, SocketFlags.None, remoteEp, ct).ConfigureAwait(false);
-                if (res.ReceivedBytes <= 0) continue;
-
-                var json = Encoding.UTF8.GetString(buffer, 0, res.ReceivedBytes);
-                try
+                if (_knownPeers.TryRemove(peer.Id, out _))
                 {
-                    using var doc = JsonDocument.Parse(json);
-                    var root = doc.RootElement;
-                    if (!root.TryGetProperty("app", out var appEl) || appEl.GetString() != "SanDen") continue;
-                    var devId = root.TryGetProperty("deviceId", out var didEl) ? didEl.GetString() ?? "" : "";
-                    if (devId.Equals(PcId, StringComparison.OrdinalIgnoreCase)) continue;
-                    var devType = root.TryGetProperty("deviceType", out var dtEl) ? dtEl.GetString() ?? "ANDROID" : "ANDROID";
-                    if (!devType.Equals("ANDROID", StringComparison.OrdinalIgnoreCase) &&
-                        !devType.Equals("PC", StringComparison.OrdinalIgnoreCase)) continue;
-
-                    var url = root.TryGetProperty("url", out var uEl) ? uEl.GetString() ?? "" : "";
-                    if (string.IsNullOrWhiteSpace(url) && res.RemoteEndPoint is IPEndPoint ipEp)
+                    try
                     {
-                        var p = root.TryGetProperty("port", out var pEl) && pEl.TryGetInt32(out var pv) ? pv : DefaultPort;
-                        url = $"http://{ipEp.Address}:{p}";
+                        if (File.Exists(LastPeerCacheFile) && File.ReadAllText(LastPeerCacheFile).Trim().Equals(norm, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var fallbackPeer = _knownPeers.Values.FirstOrDefault(x => x.DeviceType.Equals("ANDROID", StringComparison.OrdinalIgnoreCase));
+                            if (fallbackPeer != null) File.WriteAllText(LastPeerCacheFile, fallbackPeer.Url);
+                            else File.Delete(LastPeerCacheFile);
+                        }
                     }
-
-                    if (!string.IsNullOrWhiteSpace(url))
-                    {
-                        _ = ProbeDeviceInfoAsync(url, isUsb: false, ct);
-                    }
-                }
-                catch
-                {
-                    // Ignore malformed UDP packets
+                    catch { }
+                    PeerRemoved?.Invoke(peer.Id);
                 }
             }
         }
-        catch
+    }
+
+    private async Task GossipPeersFromMeshAsync(CancellationToken ct)
+    {
+        var snapshot = _knownPeers.Values
+            .Where(p => !string.IsNullOrWhiteSpace(p.Url))
+            .ToList();
+        if (snapshot.Count == 0) return;
+
+        var discoveredUrls = new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        using var sem = new SemaphoreSlim(6);
+        var queryTasks = snapshot.Select(async p =>
         {
-            // Listener stopped
-        }
-        finally
+            await sem.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(2200);
+                var json = await _http.GetStringAsync($"{p.Url}/api/peers", cts.Token).ConfigureAwait(false);
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind != JsonValueKind.Array) return;
+                foreach (var el in doc.RootElement.EnumerateArray())
+                {
+                    var peerId = el.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
+                    if (peerId.Equals(PcId, StringComparison.OrdinalIgnoreCase)) continue;
+                    var peerUrl = el.TryGetProperty("url", out var uEl) ? uEl.GetString() ?? "" : "";
+                    var normUrl = NormalizeUrl(peerUrl);
+                    if (string.IsNullOrEmpty(normUrl) || IsSelfUrl(normUrl)) continue;
+                    discoveredUrls[normUrl] = true;
+                }
+            }
+            catch { }
+            finally { sem.Release(); }
+        });
+        await Task.WhenAll(queryTasks).ConfigureAwait(false);
+
+        if (discoveredUrls.IsEmpty) return;
+
+        using var probeSem = new SemaphoreSlim(6);
+        var probeTasks = discoveredUrls.Keys
+            .Where(url =>
+            {
+                var existing = _knownPeers.Values.FirstOrDefault(p => p.Url.Equals(url, StringComparison.OrdinalIgnoreCase));
+                return existing == null || (DateTime.UtcNow - existing.LastSeen).TotalSeconds >= 10;
+            })
+            .Select(async url =>
+            {
+                await probeSem.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await ProbeDeviceInfoAsync(url, url.Contains("127.0.0.1"), ct).ConfigureAwait(false);
+                }
+                finally { probeSem.Release(); }
+            });
+        await Task.WhenAll(probeTasks).ConfigureAwait(false);
+    }
+
+    private async Task CheckStalePeersAsync(CancellationToken ct)
+    {
+        var stale = _knownPeers.Values
+            .Where(p => (DateTime.UtcNow - p.LastSeen).TotalSeconds >= 10)
+            .ToList();
+        if (stale.Count == 0) return;
+
+        using var sem = new SemaphoreSlim(6);
+        var tasks = stale.Select(async p =>
         {
-            try { sock?.Dispose(); } catch { }
+            await sem.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var res = await ProbeDeviceInfoAsync(p.Url, p.IsUsb, ct).ConfigureAwait(false);
+                if (res == null)
+                {
+                    MarkPeerFailureByUrl(p.Url, immediateRemoveThreshold: 2);
+                }
+            }
+            finally { sem.Release(); }
+        });
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    private async Task RunUdpDiscoveryListenerAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            Socket? sock = null;
+            try
+            {
+                sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                sock.EnableBroadcast = true;
+                sock.Bind(new IPEndPoint(IPAddress.Any, DiscoveryUdpPort));
+
+                var buffer = new byte[8192];
+                EndPoint remoteEp = new IPEndPoint(IPAddress.Any, 0);
+
+                while (!ct.IsCancellationRequested)
+                {
+                    var res = await sock.ReceiveFromAsync(buffer, SocketFlags.None, remoteEp, ct).ConfigureAwait(false);
+                    if (res.ReceivedBytes <= 0) continue;
+
+                    var json = Encoding.UTF8.GetString(buffer, 0, res.ReceivedBytes);
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(json);
+                        var root = doc.RootElement;
+                        if (!root.TryGetProperty("app", out var appEl) || appEl.GetString() != "SanDen") continue;
+                        var devId = root.TryGetProperty("deviceId", out var didEl) ? didEl.GetString() ?? "" : "";
+                        if (devId.Equals(PcId, StringComparison.OrdinalIgnoreCase)) continue;
+                        var devType = root.TryGetProperty("deviceType", out var dtEl) ? dtEl.GetString() ?? "ANDROID" : "ANDROID";
+                        if (!devType.Equals("ANDROID", StringComparison.OrdinalIgnoreCase) &&
+                            !devType.Equals("PC", StringComparison.OrdinalIgnoreCase)) continue;
+
+                        var rawPort = root.TryGetProperty("port", out var pEl) && pEl.TryGetInt32(out var pv) ? pv : DefaultPort;
+                        var validPort = rawPort is > 0 and <= 65535 ? rawPort : DefaultPort;
+                        var senderIp = res.RemoteEndPoint is IPEndPoint ipEp ? ipEp.Address.ToString() : "";
+
+                        // SECURITY FIX (A-H1/W-H1): a beacon can only point at the machine that sent it.
+                        // The URL inside the packet is ignored, so strangers cannot make us probe other hosts.
+                        if (!string.IsNullOrEmpty(senderIp) && PairingAuth.IsAllowedPeerHost(senderIp))
+                        {
+                            var senderUrl = $"http://{senderIp}:{validPort}";
+                            var existing = _knownPeers.Values.FirstOrDefault(p => p.Url.Equals(senderUrl, StringComparison.OrdinalIgnoreCase));
+                            bool fresh = existing != null && (DateTime.UtcNow - existing.LastSeen).TotalSeconds < 10;
+                            if (!fresh && !IsSelfUrl(senderUrl))
+                            {
+                                _ = ProbeDeviceInfoAsync(senderUrl, isUsb: false, ct);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore malformed UDP packets
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                // Transient socket/interface reset — recreate socket cleanly after delay
+            }
+            finally
+            {
+                try { sock?.Dispose(); } catch { }
+            }
+
+            try { await Task.Delay(2000, ct).ConfigureAwait(false); } catch { break; }
         }
     }
 
     private async Task RunPcAnnounceLoopAsync(Func<string> getActiveBaseUrl, CancellationToken ct)
     {
-        using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
-        {
-            EnableBroadcast = true
-        };
-
         while (!ct.IsCancellationRequested)
         {
+            Socket? udp = null;
             try
             {
-                var localIp = GetActiveLocalIPv4Addresses().FirstOrDefault()?.ToString() ?? "";
-                var myUrl = !string.IsNullOrEmpty(LocalPeerUrl)
-                    ? LocalPeerUrl
-                    : (LocalHttpPort > 0 && !string.IsNullOrEmpty(localIp) ? $"http://{localIp}:{LocalHttpPort}" : "");
-                var payloadObj = new
+                udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
                 {
-                    app = "SanDen",
-                    deviceId = PcId,
-                    deviceName = PcName,
-                    deviceType = "PC",
-                    ip = localIp,
-                    port = LocalHttpPort,
-                    url = myUrl
+                    EnableBroadcast = true
                 };
-                var raw = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payloadObj));
 
-                var broadcastTargets = GetBroadcastAddresses();
-                foreach (var bcast in broadcastTargets)
+                while (!ct.IsCancellationRequested)
                 {
                     try
                     {
-                        await udp.SendToAsync(raw, SocketFlags.None, new IPEndPoint(bcast, DiscoveryUdpPort), ct).ConfigureAwait(false);
-                    }
-                    catch { }
-                }
+                        if (LocalHttpPort <= 0)
+                        {
+                            await Task.Delay(350, ct).ConfigureAwait(false);
+                            continue;
+                        }
+                        var localIp = GetActiveLocalIPv4Addresses().FirstOrDefault()?.ToString() ?? "";
+                        if (!string.IsNullOrEmpty(localIp))
+                        {
+                            LocalPeerUrl = $"http://{localIp}:{LocalHttpPort}";
+                        }
+                        var myUrl = LocalPeerUrl;
+                        // FIX (A-L6/W-L5): the broadcast beacon no longer carries the computer name.
+                        var payloadObj = new
+                        {
+                            app = "SanDen",
+                            deviceId = PcId,
+                            deviceType = "PC",
+                            ip = localIp,
+                            port = LocalHttpPort,
+                            url = myUrl
+                        };
+                        var raw = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payloadObj));
+                        var announceRaw = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+                        {
+                            payloadObj.app,
+                            payloadObj.deviceId,
+                            deviceName = PcName,
+                            payloadObj.deviceType,
+                            payloadObj.ip,
+                            payloadObj.port,
+                            payloadObj.url
+                        }));
 
-                var activeUrl = NormalizeUrl(getActiveBaseUrl());
-                if (!string.IsNullOrEmpty(activeUrl))
-                {
-                    using var content = new ByteArrayContent(raw);
-                    content.Headers.TryAddWithoutValidation("Content-Type", "application/json");
-                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    cts.CancelAfter(1800);
-                    try
-                    {
-                        await _http.PostAsync($"{activeUrl}/api/peers/announce", content, cts.Token).ConfigureAwait(false);
+                        var broadcastTargets = GetBroadcastAddresses();
+                        foreach (var bcast in broadcastTargets)
+                        {
+                            try
+                            {
+                                await udp.SendToAsync(raw, SocketFlags.None, new IPEndPoint(bcast, DiscoveryUdpPort), ct).ConfigureAwait(false);
+                            }
+                            catch { }
+                        }
+
+                        var announceTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var activeUrl = NormalizeUrl(getActiveBaseUrl());
+                        if (!string.IsNullOrEmpty(activeUrl) && !IsSelfUrl(activeUrl)) announceTargets.Add(activeUrl);
+                        foreach (var kp in _knownPeers.Values)
+                        {
+                            var u = NormalizeUrl(kp.Url);
+                            if (!string.IsNullOrEmpty(u) && !IsSelfUrl(u)) announceTargets.Add(u);
+                        }
+
+                        if (announceTargets.Count > 0)
+                        {
+                            using var sem = new SemaphoreSlim(6);
+                            var announceTasks = announceTargets.Select(async peerUrl =>
+                            {
+                                await sem.WaitAsync(ct).ConfigureAwait(false);
+                                try
+                                {
+                                    // The signed announce goes only to paired devices, so it may carry the PC name
+                                    // (the public UDP beacon above does not).
+                                    using var content = new ByteArrayContent(announceRaw);
+                                    content.Headers.TryAddWithoutValidation("Content-Type", "application/json");
+                                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                    cts.CancelAfter(1800);
+                                    await _http.PostAsync($"{peerUrl}/api/peers/announce", content, cts.Token).ConfigureAwait(false);
+                                }
+                                catch { }
+                                finally { sem.Release(); }
+                            });
+                            await Task.WhenAll(announceTasks).ConfigureAwait(false);
+                        }
                     }
                     catch { }
+
+                    // PERF FIX (W-P1): announce every 5 s instead of every 3 s.
+                    await Task.Delay(5000, ct).ConfigureAwait(false);
                 }
             }
-            catch { }
-
-            await Task.Delay(3000, ct).ConfigureAwait(false);
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                try { await Task.Delay(2000, ct).ConfigureAwait(false); } catch { break; }
+            }
+            finally
+            {
+                try { udp?.Dispose(); } catch { }
+            }
         }
     }
 
@@ -518,37 +887,50 @@ public sealed partial class ContinuityHubService : IDisposable
     {
         // Immediately hydrate UI from persistent offline mesh store
         var initialCh = getActiveChannel();
-        var cached = Store.GetMessagesForChannel(initialCh, PcId).Select(ToViewModel).ToList();
+        var cached = Store.GetLocalMessagesForChannel(initialCh).Select(ToViewModel).ToList();
         if (cached.Count > 0)
         {
             ChannelsUpdated?.Invoke(Store.GetChannels());
             MessagesFetched?.Invoke(cached);
         }
 
+        // PERF FIX (W-P1): live updates arrive over the WebSocket; HTTP polling is only a
+        // fallback. When the socket is open we poll far less often.
         int tick = 0;
         while (!ct.IsCancellationRequested)
         {
             var baseUrl = NormalizeUrl(getActiveBaseUrl());
             var channel = getActiveChannel();
+            bool wsOpen = _ws != null && _ws.State == WebSocketState.Open && _wsConnectedUrl == baseUrl;
             if (!string.IsNullOrEmpty(baseUrl))
             {
                 _ = EnsureWebSocketConnectedAsync(baseUrl, ct);
-                await FetchChannelsAsync(baseUrl, ct).ConfigureAwait(false);
-                await FetchMessagesAsync(baseUrl, channel, ct).ConfigureAwait(false);
-
-                if (tick % 2 == 0)
+                if (!wsOpen || tick % 4 == 0)
                 {
-                    await ProbeDeviceInfoAsync(baseUrl, baseUrl.Contains("127.0.0.1"), ct).ConfigureAwait(false);
-                    await FetchVaultFilesAsync(baseUrl, ct).ConfigureAwait(false);
+                    await FetchChannelsAsync(baseUrl, ct).ConfigureAwait(false);
+                    await FetchMessagesAsync(baseUrl, channel, ct).ConfigureAwait(false);
+                }
+
+                if (!wsOpen || tick % 3 == 0)
+                {
+                    var probed = await ProbeDeviceInfoAsync(baseUrl, baseUrl.Contains("127.0.0.1"), ct).ConfigureAwait(false);
+                    if (probed == null)
+                    {
+                        MarkPeerFailureByUrl(baseUrl, immediateRemoveThreshold: 2);
+                    }
+                    else if (tick % 6 == 0)
+                    {
+                        await FetchVaultFilesAsync(baseUrl, ct).ConfigureAwait(false);
+                    }
                 }
             }
 
-            if (tick % 2 == 1 && !_knownPeers.IsEmpty)
+            if (!_knownPeers.IsEmpty && (!wsOpen || tick % 3 == 0))
             {
                 await SyncAllPeersOnceAsync(channel, manualTrigger: false, ct).ConfigureAwait(false);
             }
             tick++;
-            await Task.Delay(2200, ct).ConfigureAwait(false);
+            await Task.Delay(2000, ct).ConfigureAwait(false);
         }
     }
 
@@ -567,12 +949,10 @@ public sealed partial class ContinuityHubService : IDisposable
 
             try { _ws?.Dispose(); } catch { }
             _ws = new ClientWebSocket();
-            var key = GetConfiguredPasskey();
-            if (!string.IsNullOrEmpty(key))
-            {
-                _ws.Options.SetRequestHeader("X-SanDen-Key", key);
-            }
             var wsUri = new Uri(baseUrl.Replace("http://", "ws://").Replace("https://", "wss://") + "/ws");
+            // Only verified peers get a signed upgrade request (no credentials to strangers).
+            if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var httpUri) || !IsVerifiedPeerUri(httpUri)) return;
+            _ws.Options.SetRequestHeader(PairingAuth.AuthHeader, PairingAuth.BuildAuthHeader("GET", "/ws"));
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connectCts.CancelAfter(3000);
             await _ws.ConnectAsync(wsUri, connectCts.Token).ConfigureAwait(false);
@@ -601,6 +981,8 @@ public sealed partial class ContinuityHubService : IDisposable
                 var res = await ws.ReceiveAsync(buf, ct).ConfigureAwait(false);
                 if (res.MessageType == WebSocketMessageType.Close) break;
                 sb.Append(Encoding.UTF8.GetString(buf, 0, res.Count));
+                // SECURITY FIX (W-M7): cap a single WebSocket message at ~2 MB.
+                if (sb.Length > 2_000_000) break;
                 if (res.EndOfMessage)
                 {
                     var msgJson = sb.ToString();
@@ -609,8 +991,21 @@ public sealed partial class ContinuityHubService : IDisposable
                     if (parsed != null)
                     {
                         var sourcePeerId = _knownPeers.Values.FirstOrDefault(p => p.Url.Equals(_wsConnectedUrl, StringComparison.OrdinalIgnoreCase))?.Id;
+                        if (!string.IsNullOrEmpty(parsed.TargetPeerId))
+                        {
+                            if (parsed.TargetPeerId.Equals(PcId, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(sourcePeerId))
+                            {
+                                parsed.TargetPeerId = sourcePeerId;
+                            }
+                            else if (string.IsNullOrEmpty(sourcePeerId) || !parsed.TargetPeerId.Equals(sourcePeerId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+                        }
+                        bool existedBefore = !string.IsNullOrWhiteSpace(parsed.MsgUid) && Store.GetMessageByUid(parsed.MsgUid) != null;
                         var stored = Store.MergeOrUpdate(ToStoredMessage(parsed), sourcePeerId);
                         LiveMessagePushed?.Invoke(ToViewModel(stored));
+                        TryRaiseIncomingNotification(stored, existedBefore);
                     }
                 }
             }
@@ -669,16 +1064,34 @@ public sealed partial class ContinuityHubService : IDisposable
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.ValueKind != JsonValueKind.Array) return;
 
-            var peerId = _knownPeers.Values.FirstOrDefault(p => p.Url.Equals(baseUrl, StringComparison.OrdinalIgnoreCase))?.Id;
+            var peerId = _knownPeers.Values.FirstOrDefault(p => p.Url.Equals(baseUrl, StringComparison.OrdinalIgnoreCase))?.Id ?? "";
             foreach (var el in doc.RootElement.EnumerateArray())
             {
                 var vm = ParseMessageElement(el);
-                if (vm != null && (string.IsNullOrEmpty(vm.TargetPeerId) || vm.TargetPeerId.Equals(PcId, StringComparison.OrdinalIgnoreCase)))
+                if (vm != null)
                 {
-                    Store.MergeOrUpdate(ToStoredMessage(vm), peerId);
+                    if (!string.IsNullOrEmpty(vm.TargetPeerId))
+                    {
+                        if (vm.TargetPeerId.Equals(PcId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!string.IsNullOrEmpty(peerId))
+                                vm.TargetPeerId = peerId;
+                        }
+                        else if (string.IsNullOrEmpty(peerId) || !vm.TargetPeerId.Equals(peerId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                    }
+                    bool existedBefore = !string.IsNullOrWhiteSpace(vm.MsgUid) && Store.GetMessageByUid(vm.MsgUid) != null;
+                    var stored = Store.MergeOrUpdate(ToStoredMessage(vm), string.IsNullOrEmpty(peerId) ? null : peerId);
+                    if (!existedBefore)
+                    {
+                        LiveMessagePushed?.Invoke(ToViewModel(stored));
+                    }
+                    TryRaiseIncomingNotification(stored, existedBefore);
                 }
             }
-            var merged = Store.GetMessagesForChannel(ch, PcId).Select(ToViewModel).ToList();
+            var merged = Store.GetLocalMessagesForChannel(ch).Select(ToViewModel).ToList();
             MessagesFetched?.Invoke(merged);
         }
         catch { }
@@ -726,26 +1139,21 @@ public sealed partial class ContinuityHubService : IDisposable
         {
             MsgUid = msgUid,
             Channel = ch,
-            Sender = "LAPTOP",
+            Sender = PcName,
             TargetPeerId = targetPeerId ?? "",
             Type = type,
             TextContent = text,
             Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         }, PcId);
-        MessagesFetched?.Invoke(Store.GetMessagesForChannel(ch, PcId).Select(ToViewModel).ToList());
+        LiveMessagePushed?.Invoke(ToViewModel(stored));
+        MessagesFetched?.Invoke(Store.GetLocalMessagesForChannel(ch).Select(ToViewModel).ToList());
 
-        bool isGroup = string.IsNullOrEmpty(targetPeerId);
-        var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var cleanUrl = NormalizeUrl(baseUrl);
-        if (!string.IsNullOrEmpty(cleanUrl)) targets.Add(cleanUrl);
-        if (isGroup)
+        if (_knownPeers.IsEmpty)
         {
-            foreach (var p in _knownPeers.Values)
-            {
-                var u = NormalizeUrl(p.Url);
-                if (!string.IsNullOrEmpty(u)) targets.Add(u);
-            }
+            await GossipPeersFromMeshAsync(ct).ConfigureAwait(false);
         }
+
+        var targets = ResolveTargetUrls(baseUrl, targetPeerId);
 
         if (targets.Count == 0)
         {
@@ -756,7 +1164,7 @@ public sealed partial class ContinuityHubService : IDisposable
         var payload = new
         {
             channel = ch,
-            sender = "LAPTOP",
+            sender = PcName,
             originId = PcId,
             targetPeerId = targetPeerId ?? "",
             msgUid,
@@ -764,26 +1172,64 @@ public sealed partial class ContinuityHubService : IDisposable
             textContent = text
         };
         var json = JsonSerializer.Serialize(payload);
-        bool anyOk = false;
+        int okCount = 0;
 
-        foreach (var peerUrl in targets)
+        using var sem = new SemaphoreSlim(6);
+        var sendTasks = targets.Select(async peerUrl =>
         {
+            await sem.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 using var content = new StringContent(json, Encoding.UTF8, "application/json");
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                cts.CancelAfter(4500);
+                cts.CancelAfter(3500);
                 using var resp = await _http.PostAsync($"{peerUrl}/api/messages", content, cts.Token).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
                 {
-                    anyOk = true;
+                    Interlocked.Increment(ref okCount);
                     var pid = _knownPeers.Values.FirstOrDefault(p => p.Url.Equals(peerUrl, StringComparison.OrdinalIgnoreCase))?.Id;
                     if (!string.IsNullOrEmpty(pid)) Store.MergeOrUpdate(stored, pid);
                 }
             }
             catch { }
+            finally { sem.Release(); }
+        });
+        await Task.WhenAll(sendTasks).ConfigureAwait(false);
+        return okCount > 0;
+    }
+
+    private HashSet<string> ResolveTargetUrls(string baseUrl, string? targetPeerId)
+    {
+        var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cleanUrl = NormalizeUrl(baseUrl);
+        if (string.IsNullOrEmpty(targetPeerId))
+        {
+            if (!string.IsNullOrEmpty(cleanUrl)) targets.Add(cleanUrl);
+            foreach (var p in _knownPeers.Values)
+            {
+                var u = NormalizeUrl(p.Url);
+                if (!string.IsNullOrEmpty(u)) targets.Add(u);
+            }
+            return targets;
         }
-        return anyOk;
+
+        var matchedPeer = _knownPeers.TryGetValue(targetPeerId, out var directPeer)
+            ? directPeer
+            : _knownPeers.Values.FirstOrDefault(p => p.Id.Equals(targetPeerId, StringComparison.OrdinalIgnoreCase));
+        var targetUrl = NormalizeUrl(matchedPeer?.Url ?? "");
+        if (!string.IsNullOrEmpty(targetUrl))
+        {
+            targets.Add(targetUrl);
+        }
+        else if (!string.IsNullOrEmpty(cleanUrl))
+        {
+            var basePeer = _knownPeers.Values.FirstOrDefault(p => NormalizeUrl(p.Url).Equals(cleanUrl, StringComparison.OrdinalIgnoreCase));
+            if (basePeer != null && basePeer.Id.Equals(targetPeerId, StringComparison.OrdinalIgnoreCase))
+            {
+                targets.Add(cleanUrl);
+            }
+        }
+        return targets;
     }
 
     public async Task<bool> UploadFileAsync(
@@ -802,17 +1248,23 @@ public sealed partial class ContinuityHubService : IDisposable
         long total = info.Length;
         string name = info.Name;
         string msgUid = $"{PcId}_{Guid.NewGuid():N}";
-        string fileHash = Store.ComputeOrGetSha256(filePath);
-        if (!string.IsNullOrEmpty(fileHash))
+
+        // For files <= 16 MB compute SHA-256 upfront (~15 ms); for large videos insert bubble IMMEDIATELY first!
+        string fileHash = "";
+        if (total <= 16L * 1024 * 1024)
         {
-            Store.RegisterLocalFile(fileHash, filePath);
+            fileHash = Store.ComputeOrGetSha256(filePath);
+            if (!string.IsNullOrEmpty(fileHash))
+            {
+                Store.RegisterLocalFile(fileHash, filePath);
+            }
         }
 
         var stored = Store.MergeOrUpdate(new StoredMeshMessage
         {
             MsgUid = msgUid,
             Channel = ch,
-            Sender = "LAPTOP",
+            Sender = PcName,
             TargetPeerId = targetPeerId ?? "",
             Type = "FILE",
             FileName = name,
@@ -820,20 +1272,41 @@ public sealed partial class ContinuityHubService : IDisposable
             FileHash = fileHash,
             Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         }, PcId);
-        MessagesFetched?.Invoke(Store.GetMessagesForChannel(ch, PcId).Select(ToViewModel).ToList());
 
-        bool isGroup = string.IsNullOrEmpty(targetPeerId);
-        var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var cleanUrl = NormalizeUrl(baseUrl);
-        if (!string.IsNullOrEmpty(cleanUrl)) targets.Add(cleanUrl);
-        if (isGroup)
+        var immediateVm = ToViewModel(stored);
+        immediateVm.LocalCachedPath = filePath;
+        immediateVm.IsZeroCopyOrigin = true;
+        LiveMessagePushed?.Invoke(immediateVm);
+        MessagesFetched?.Invoke(Store.GetLocalMessagesForChannel(ch).Select(m =>
         {
-            foreach (var p in _knownPeers.Values)
+            var vm = ToViewModel(m);
+            if (vm.MsgUid.Equals(msgUid, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(vm.LocalCachedPath))
             {
-                var u = NormalizeUrl(p.Url);
-                if (!string.IsNullOrEmpty(u)) targets.Add(u);
+                vm.LocalCachedPath = filePath;
+                vm.IsZeroCopyOrigin = true;
+            }
+            return vm;
+        }).ToList());
+
+        if (string.IsNullOrEmpty(fileHash))
+        {
+            uiInvoke(() => progressItem.StatusText = $"Indexing SHA-256 • {FileFormatHelper.FormatSize(total)}…");
+            fileHash = await Task.Run(() => Store.ComputeOrGetSha256(filePath), ct).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(fileHash))
+            {
+                Store.RegisterLocalFile(fileHash, filePath);
+                Store.UpdateMessageFileHash(msgUid, fileHash);
+                stored.FileHash = fileHash;
             }
         }
+
+        if (_knownPeers.IsEmpty)
+        {
+            await GossipPeersFromMeshAsync(ct).ConfigureAwait(false);
+        }
+
+        var cleanUrl = NormalizeUrl(baseUrl);
+        var targets = ResolveTargetUrls(baseUrl, targetPeerId);
 
         if (targets.Count == 0)
         {
@@ -847,11 +1320,13 @@ public sealed partial class ContinuityHubService : IDisposable
             return true;
         }
 
-        bool anyOk = false;
+        int okCount = 0;
         int dedupLinkedCount = 0;
 
-        foreach (var peerUrl in targets)
+        using var sem = new SemaphoreSlim(4);
+        var uploadTasks = targets.Select(async peerUrl =>
         {
+            await sem.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 if (!string.IsNullOrEmpty(fileHash) && await PeerHasHashAsync(peerUrl, fileHash, ct).ConfigureAwait(false))
@@ -859,11 +1334,11 @@ public sealed partial class ContinuityHubService : IDisposable
                     bool linked = await SendFileLinkToPeerAsync(peerUrl, ch, name, total, fileHash, "", msgUid, targetPeerId ?? "", ct).ConfigureAwait(false);
                     if (linked)
                     {
-                        anyOk = true;
-                        dedupLinkedCount++;
+                        Interlocked.Increment(ref okCount);
+                        Interlocked.Increment(ref dedupLinkedCount);
                         var pidLink = _knownPeers.Values.FirstOrDefault(p => p.Url.Equals(peerUrl, StringComparison.OrdinalIgnoreCase))?.Id;
                         if (!string.IsNullOrEmpty(pidLink)) Store.MergeOrUpdate(stored, pidLink);
-                        continue;
+                        return;
                     }
                 }
 
@@ -873,8 +1348,11 @@ public sealed partial class ContinuityHubService : IDisposable
                     double frac = tot > 0 ? (double)sent / tot : 1.0;
                     uiInvoke(() =>
                     {
-                        progressItem.Progress = frac;
-                        progressItem.StatusText = $"Uploading • {(int)(frac * 100)}% ({FileFormatHelper.FormatSize(sent)} / {FileFormatHelper.FormatSize(tot)})";
+                        if (frac >= progressItem.Progress)
+                        {
+                            progressItem.Progress = frac;
+                            progressItem.StatusText = $"Uploading • {(int)(frac * 100)}% ({FileFormatHelper.FormatSize(sent)} / {FileFormatHelper.FormatSize(tot)})";
+                        }
                     });
                 });
 
@@ -885,7 +1363,7 @@ public sealed partial class ContinuityHubService : IDisposable
                 req.Content.Headers.ContentLength = total;
                 req.Headers.TryAddWithoutValidation("X-File-Name", Uri.EscapeDataString(name));
                 req.Headers.TryAddWithoutValidation("X-Channel", Uri.EscapeDataString(ch));
-                req.Headers.TryAddWithoutValidation("X-Sender-Name", "LAPTOP");
+                req.Headers.TryAddWithoutValidation("X-Sender-Name", Uri.EscapeDataString(PcName));
                 req.Headers.TryAddWithoutValidation("X-Origin-Id", PcId);
                 if (!string.IsNullOrEmpty(targetPeerId))
                 {
@@ -900,13 +1378,17 @@ public sealed partial class ContinuityHubService : IDisposable
                 using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
                 {
-                    anyOk = true;
+                    Interlocked.Increment(ref okCount);
                     var pidUp = _knownPeers.Values.FirstOrDefault(p => p.Url.Equals(peerUrl, StringComparison.OrdinalIgnoreCase))?.Id;
                     if (!string.IsNullOrEmpty(pidUp)) Store.MergeOrUpdate(stored, pidUp);
                 }
             }
             catch { }
-        }
+            finally { sem.Release(); }
+        });
+        await Task.WhenAll(uploadTasks).ConfigureAwait(false);
+
+        bool anyOk = okCount > 0;
 
         if (anyOk)
         {
@@ -921,9 +1403,9 @@ public sealed partial class ContinuityHubService : IDisposable
             });
             if (!string.IsNullOrEmpty(cleanUrl))
             {
-                await FetchVaultFilesAsync(cleanUrl, ct).ConfigureAwait(false);
+                _ = FetchVaultFilesAsync(cleanUrl, ct);
             }
-            MessagesFetched?.Invoke(Store.GetMessagesForChannel(ch, PcId).Select(ToViewModel).ToList());
+            MessagesFetched?.Invoke(Store.GetLocalMessagesForChannel(ch).Select(ToViewModel).ToList());
             return true;
         }
 
@@ -977,6 +1459,8 @@ public sealed partial class ContinuityHubService : IDisposable
             ? Path.Combine(targetDir, safeName)
             : ResolveCollisionFreePath(Path.Combine(targetDir, safeName));
 
+        // FIX (W-M1 / A-B4 pattern): stream into a .part file, verify, then rename atomically.
+        var partPath = destPath + ".part";
         try
         {
             if (useThumbCache && File.Exists(destPath) && new FileInfo(destPath).Length > 0)
@@ -986,10 +1470,20 @@ public sealed partial class ContinuityHubService : IDisposable
             if (!resp.IsSuccessStatusCode) return null;
 
             long total = resp.Content.Headers.ContentLength ?? -1L;
+            if (!useThumbCache && expectedSize > 0 && total >= 0 && total != expectedSize) return null;
+            if (total > 0)
+            {
+                var root = Path.GetPathRoot(Path.GetFullPath(targetDir));
+                if (!string.IsNullOrEmpty(root))
+                {
+                    var free = new DriveInfo(root).AvailableFreeSpace;
+                    if (free < total + 64L * 1024 * 1024) throw new IOException("Not enough free disk space");
+                }
+            }
             await using var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long readTotal = 0;
-            await using (var fileOut = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.Read, 262144, useAsync: true))
+            await using (var fileOut = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 262144, useAsync: true))
             {
                 var buf = new byte[262144];
                 long lastTick = 0;
@@ -1000,6 +1494,8 @@ public sealed partial class ContinuityHubService : IDisposable
                     if (!useThumbCache) sha.AppendData(buf, 0, n);
                     await fileOut.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
                     readTotal += n;
+                    if (total >= 0 && readTotal > total) throw new IOException("Peer sent more data than announced");
+                    if (useThumbCache && readTotal > 32L * 1024 * 1024) throw new IOException("Thumbnail too large");
 
                     if (progressItem != null && uiInvoke != null)
                     {
@@ -1020,20 +1516,37 @@ public sealed partial class ContinuityHubService : IDisposable
                 }
             }
 
+            // Truncated transfer → discard (never register a partial file as complete).
+            if (total >= 0 && readTotal != total) throw new IOException("Download truncated");
+
             string finalPath = destPath;
             if (!useThumbCache)
             {
                 var actualHash = Convert.ToHexStringLower(sha.GetHashAndReset());
+                // SECURITY FIX (W-M1): the content must match the hash we asked for.
+                if (!string.IsNullOrWhiteSpace(fileHash) &&
+                    !actualHash.Equals(fileHash.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new IOException("Downloaded content does not match the expected SHA-256");
+                }
                 var existingDup = Store.ResolveExistingFile(actualHash);
                 if (!string.IsNullOrEmpty(existingDup) && !existingDup.Equals(destPath, StringComparison.OrdinalIgnoreCase))
                 {
-                    try { File.Delete(destPath); } catch { }
+                    try { File.Delete(partPath); } catch { }
                     finalPath = existingDup;
                 }
                 else
                 {
+                    destPath = ResolveCollisionFreePath(destPath);
+                    File.Move(partPath, destPath);
+                    finalPath = destPath;
+                    ApplyMarkOfTheWeb(destPath, cleanUrl);
                     Store.RegisterLocalFile(actualHash, destPath);
                 }
+            }
+            else
+            {
+                File.Move(partPath, destPath, overwrite: true);
             }
 
             if (progressItem != null && uiInvoke != null)
@@ -1053,6 +1566,7 @@ public sealed partial class ContinuityHubService : IDisposable
         }
         catch
         {
+            try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
             if (progressItem != null && uiInvoke != null)
             {
                 uiInvoke(() =>
@@ -1272,34 +1786,52 @@ public sealed partial class ContinuityHubService : IDisposable
             FileName = el.TryGetProperty("fileName", out var fnEl) ? fnEl.GetString() ?? "" : "",
             FileSize = el.TryGetProperty("fileSize", out var fsEl) && fsEl.TryGetInt64(out var fsv) ? fsv : 0,
             FileHash = el.TryGetProperty("fileHash", out var fhEl) ? fhEl.GetString() ?? "" : "",
-            MimeType = el.TryGetProperty("mimeType", out var mEl) ? mEl.GetString() ?? "" : "",
+            MimeType = SanitizeMimeType(el.TryGetProperty("mimeType", out var mEl) ? mEl.GetString() ?? "" : ""),
             Timestamp = el.TryGetProperty("timestamp", out var tsEl) && tsEl.TryGetInt64(out var tsv) ? tsv : 0
         };
     }
 
     public static List<IPAddress> GetActiveLocalIPv4Addresses()
     {
-        var list = new List<IPAddress>();
+        var preferred = new List<(int Score, IPAddress Addr)>();
+        var fallback = new List<IPAddress>();
         try
         {
             foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (ni.OperationalStatus != OperationalStatus.Up ||
-                    ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
 
-                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                var desc = $"{ni.Name} {ni.Description}".ToLowerInvariant();
+                bool isVirtual = desc.Contains("virtual") || desc.Contains("hyper-v") || desc.Contains("vethernet") ||
+                                 desc.Contains("wsl") || desc.Contains("vmware") || desc.Contains("vbox") ||
+                                 desc.Contains("bluetooth") || desc.Contains("tap-") || desc.Contains("tun") ||
+                                 desc.Contains("loopback");
+
+                var props = ni.GetIPProperties();
+                bool hasGateway = props.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork);
+                int score = (ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ? 30 :
+                             ni.NetworkInterfaceType == NetworkInterfaceType.Ethernet ? 25 : 10)
+                            + (hasGateway ? 20 : 0);
+
+                foreach (var ua in props.UnicastAddresses)
                 {
-                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork &&
-                        !IPAddress.IsLoopback(ua.Address))
-                    {
-                        var s = ua.Address.ToString();
-                        if (!s.StartsWith("169.254.", StringComparison.Ordinal)) list.Add(ua.Address);
-                    }
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(ua.Address)) continue;
+                    var s = ua.Address.ToString();
+                    if (s.StartsWith("169.254.", StringComparison.Ordinal)) continue;
+                    if (isVirtual)
+                        fallback.Add(ua.Address);
+                    else
+                        preferred.Add((score, ua.Address));
                 }
             }
         }
         catch { }
-        return list;
+
+        if (preferred.Count > 0)
+            return preferred.OrderByDescending(x => x.Score).Select(x => x.Addr).ToList();
+        return fallback;
     }
 
     private static List<IPAddress> GetBroadcastAddresses()
@@ -1332,53 +1864,92 @@ public sealed partial class ContinuityHubService : IDisposable
 
     public static string? FindAdbExecutable()
     {
+        // SECURITY FIX (W-M5): prefer the real Android SDK locations over arbitrary PATH entries,
+        // and never use relative PATH entries (current-directory plant).
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var candidates = new List<string>();
+        foreach (var env in new[] { "ANDROID_HOME", "ANDROID_SDK_ROOT" })
+        {
+            var root = Environment.GetEnvironmentVariable(env);
+            if (!string.IsNullOrWhiteSpace(root) && Path.IsPathFullyQualified(root))
+                candidates.Add(Path.Combine(root, "platform-tools", "adb.exe"));
+        }
+        candidates.Add(Path.Combine(localAppData, "Android", "Sdk", "platform-tools", "adb.exe"));
+        candidates.Add(Path.Combine(localAppData, "Microsoft", "WinGet", "Packages", "Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe", "platform-tools", "adb.exe"));
+        var found = candidates.FirstOrDefault(File.Exists);
+        if (found != null) return found;
+
         try
         {
             var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
             foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
             {
-                var p = Path.Combine(dir.Trim(), "adb.exe");
+                var d = dir.Trim().Trim('"');
+                if (!Path.IsPathFullyQualified(d)) continue;
+                var p = Path.Combine(d, "adb.exe");
                 if (File.Exists(p)) return p;
             }
         }
         catch { }
-
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string[] candidates =
-        [
-            Path.Combine(Environment.GetEnvironmentVariable("ANDROID_HOME") ?? "", "platform-tools", "adb.exe"),
-            Path.Combine(Environment.GetEnvironmentVariable("ANDROID_SDK_ROOT") ?? "", "platform-tools", "adb.exe"),
-            Path.Combine(localAppData, "Android", "Sdk", "platform-tools", "adb.exe"),
-            Path.Combine(localAppData, "Microsoft", "WinGet", "Packages", "Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe", "platform-tools", "adb.exe")
-        ];
-        return candidates.FirstOrDefault(File.Exists);
+        return null;
     }
 
-    private static async Task<string> RunProcessOutputAsync(string fileName, string args, int timeoutMs, CancellationToken ct)
+    /// <summary>
+    /// FIX (W-M5 / W-B3): arguments passed as a list (no injection), stderr drained (no
+    /// pipe deadlock) and the process tree is killed when the timeout fires (no orphans).
+    /// </summary>
+    private static async Task<string> RunProcessOutputAsync(string fileName, IReadOnlyList<string> args, int timeoutMs, CancellationToken ct)
     {
         var psi = new ProcessStartInfo
         {
             FileName = fileName,
-            Arguments = args,
             CreateNoWindow = true,
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+        foreach (var a in args) psi.ArgumentList.Add(a);
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start process");
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeoutMs);
-        var output = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
-        await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-        return output;
+        try
+        {
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            var output = await stdoutTask.ConfigureAwait(false);
+            try { await stderrTask.ConfigureAwait(false); } catch { }
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            return output;
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            throw;
+        }
     }
 
-    private static readonly HashSet<string> BlockedDirectLaunchExtensions = new(StringComparer.OrdinalIgnoreCase)
+    /// <summary>
+    /// SECURITY FIX (W-C2): allow-list. Only passive document/media types open with a
+    /// double-click. Everything else (executables, scripts, installers, shortcuts, disk
+    /// images, macro documents, …) is only shown selected in Explorer.
+    /// </summary>
+    private static readonly HashSet<string> SafeDirectOpenExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".exe", ".msi", ".msp", ".bat", ".cmd", ".ps1", ".vbs", ".vbe",
-        ".js", ".jse", ".wsf", ".wsh", ".scr", ".hta", ".lnk", ".cpl",
-        ".reg", ".com", ".pif", ".dll"
+        // images
+        ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".heic", ".heif", ".tif", ".tiff", ".ico",
+        // video
+        ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".webm", ".m4v", ".3gp", ".mpg", ".mpeg",
+        // audio
+        ".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".opus", ".wma",
+        // documents without macros
+        ".pdf", ".txt", ".md", ".csv", ".log", ".rtf",
+        ".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt", ".odt", ".ods", ".odp",
+        // archives open in Explorer's viewer, they do not execute
+        ".zip"
     };
+
+    public static bool IsSafeToOpenDirectly(string path)
+        => SafeDirectOpenExtensions.Contains(Path.GetExtension(path) ?? "");
 
     public static void OpenFileOrFolder(string path)
     {
@@ -1401,12 +1972,13 @@ public sealed partial class ContinuityHubService : IDisposable
 
             if (File.Exists(fullPath))
             {
-                var ext = Path.GetExtension(fullPath);
-                if (BlockedDirectLaunchExtensions.Contains(ext))
+                if (!IsSafeToOpenDirectly(fullPath))
                 {
+                    var explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                    // Windows paths cannot contain '"', so this quoting cannot be broken out of.
                     Process.Start(new ProcessStartInfo
                     {
-                        FileName = "explorer.exe",
+                        FileName = explorer,
                         Arguments = $"/select,\"{fullPath}\"",
                         UseShellExecute = false
                     });
@@ -1427,9 +1999,27 @@ public sealed partial class ContinuityHubService : IDisposable
         catch { }
     }
 
+    /// <summary>
+    /// SECURITY FIX (W-C2): tag every file received from the network with Mark-of-the-Web
+    /// (Internet zone) so SmartScreen and Office Protected View apply.
+    /// </summary>
+    internal static void ApplyMarkOfTheWeb(string filePath, string? sourceUrl = null)
+    {
+        try
+        {
+            var content = "[ZoneTransfer]\r\nZoneId=3\r\n" +
+                          (string.IsNullOrEmpty(sourceUrl) ? "" : $"HostUrl={sourceUrl.Replace("\r", "").Replace("\n", "")}\r\n");
+            File.WriteAllText(filePath + ":Zone.Identifier", content);
+        }
+        catch { }
+    }
+
     public void Dispose()
     {
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+        NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         _cts.Cancel();
+        try { Store.Flush(); } catch { }
         try { _meshListener?.Stop(); } catch { }
         try { _ws?.Dispose(); } catch { }
         try { _http.Dispose(); } catch { }

@@ -45,3 +45,9 @@ passkey.txt
 .DS_Store
 Thumbs.db
 ehthumbs.db
+
+# ---- SanDen runtime data / secrets ----
+pairing_key.dat
+pc_legacy_pairing_key.txt
+*.part
+*.old
