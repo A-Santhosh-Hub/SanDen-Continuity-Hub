@@ -1,65 +1,111 @@
-# SanDen — Zero-Cloud Continuity Hub, Mesh File Sync & Private Vault
+<div align="center">
 
-**SanDen** is a cross-platform **Android + Native Windows (.NET WPF)** zero-cloud local mesh suite for teams and personal workspaces. Connect phones, laptops, and desktops on a single Wi-Fi router (or USB ADB) to share raw videos, photos, code snippets, and clipboard items with **SHA-256 deduplication**, **offline catch-up sync**, **private 1-on-1 device routing**, and a **hidden on-device vault**.
+# 🔴 SanDen
 
----
+### Phone ⇄ PC sharing over your own Wi-Fi. No cloud, no account.
 
-## Key Capabilities
+Send text, links, clipboard and large files between your Android phone and Windows PC.
+SanDen also includes a private vault on Android.
 
-### Android App (`SanDen/` — Kotlin + Jetpack Compose)
-- **Private Media Vault (`.nomedia`)**: Keeps files excluded from Android `MediaStore`, galleries, and media players in either **Drop Folder Mode** (`/storage/emulated/0/SanDen/`) or **Private Import Mode** (`context.filesDir/vault/`).
-- **Continuity Hub (`LanTransferHub`)**: Local HTTP + RFC 6455 WebSocket server (`:54321`), UDP auto-discovery (`54322`), and mDNS/NSD mesh discovery.
-- **Channel & Device Isolation**: Broadcast in **All Group** or switch to a **1-on-1 private device thread** (`targetPeerId` Room v5 isolation) so private messages/files stay hidden from other devices.
-- **Built-in Media Experience**: Fullscreen zoomable photo viewer, Media3 ExoPlayer video player with `VideoFrameDecoder` previews, and compact waveform audio player.
+[![Release](https://img.shields.io/badge/release-v2.1.0-c62828?style=flat)](../../releases/latest)
+[![Android](https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat&logo=android&logoColor=white)](#-android-app)
+[![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d6?style=flat&logo=windows&logoColor=white)](#-windows-app)
+[![Kotlin](https://img.shields.io/badge/Kotlin-Compose-7f52ff?style=flat&logo=kotlin&logoColor=white)](SanDen)
+[![.NET](https://img.shields.io/badge/.NET%2010-WPF-512bd4?style=flat&logo=dotnet&logoColor=white)](SanDen-Windows)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat)](LICENSE)
 
-### Native Windows Desktop (`SanDen-Windows/` — .NET 10 WPF)
-- **Crimson-Obsidian Native Desktop UI**: Fast standalone WPF app (`SanDen.Desktop`) with in-app photo/video Lightbox playback, native Shell video thumbnails (`IShellItemImageFactory`), `Ctrl + V` image/file/large-code staging, `Ctrl + K` search, and drag-and-drop uploads.
-- **Embedded Windows Peer Server**: Runs a non-admin `TcpListener` mesh peer (`:54321`, fallback `:54323+`; ADB USB bridge on `54400+`) so desktops can sync directly with other desktops and laptops even when phones are disconnected.
-- **SHA-256 Deduplication & Zero-Copy Origin**: Indexes `SHA-256` hashes in `%LocalAppData%\SanDen\hash_index.json` so files shared from existing folders (e.g., `D:\RawFootage\clip.mp4`) are served in-place without duplicating into `Downloads\SanDen`, and re-shared files (`GET /api/files/has?sha256=...`) link instantly in zero bytes.
-- **Offline Catch-Up Mesh (`↻ Sync`)**: Messages and file metadata persist in `mesh_store.json` with globally unique `msgUid`s. Powered-off PCs or phones catch up missed history and fetch blobs (`/api/blob?sha256=...`) from any online peer on reconnect without creating duplicates.
-- **Hidden Vault Mode**: Optional toggle to store received desktop downloads inside a hidden `.Vault` folder (`FileAttributes.Hidden`) with full SHA-256 deduplication.
+**[⬇️ Download](../../releases/latest)** · **[📖 User guide](docs/WORKFLOW.md)** · **[🔐 Security](SECURITY.md)** · **[📝 Changelog](docs/SECURITY_CHANGELOG.md)**
 
----
-
-## Security Posture
-- **No Hardcoded Signing Secrets**: Release keystore credentials load strictly from gitignored `local.properties` or `SANDEN_KEYSTORE_*` environment variables.
-- **Origin CSRF Lock & Clean Headers**: Browser requests from untrusted `Origin`s are rejected (`403 Forbidden`), wildcard CORS headers are removed, and `X-Content-Type-Options: nosniff` + CRLF-sanitized `Content-Disposition` headers are enforced.
-- **Companion UI XSS Hardening**: `companion.html` escapes sender metadata and avoids inline event-handler string interpolation.
-- **Safe Windows File Launching**: `OpenFileOrFolder` restricts URL schemes to `http`/`https` and opens risky executable/script extensions (`.exe`, `.bat`, `.ps1`, `.vbs`, `.msi`, etc.) via `explorer.exe /select` instead of executing untrusted peer binaries directly.
-- **Optional LAN Pairing Passkey**: Configure `lan_passkey` (Android `sanden_prefs`) and `SANDEN_PASSKEY` / `%LocalAppData%\SanDen\passkey.txt` (Windows) for constant-time SHA-256 `X-SanDen-Key` enforcement.
+</div>
 
 ---
 
-## Repository Structure
+## ✨ Features
 
-```text
-SanDen/                 # Android Studio project (Kotlin, Compose, Hilt, Room v5, Media3, Coil)
-├── app/                # Application source, resources, ProGuard rules, unit tests
-├── gradle/             # Gradle 8.9 wrapper & version catalog (libs.versions.toml)
-└── build.gradle.kts
+| | |
+|---|---|
+| 📡 **Local only** | Devices talk directly over your Wi-Fi (or USB). Nothing goes through the internet. |
+| 🔑 **Pairing key** | Each install creates its own random key. Only devices with the same key can see each other. |
+| 📷 **QR pairing** | The PC shows a QR code and the phone scans it. Pairing is done in seconds, with nothing to type. |
+| 💬 **Chat & clipboard** | Send text, links, code and clipboard to all devices or to one device privately. |
+| 📁 **Big files** | Multi-GB transfers, checked with SHA-256. Broken transfers are thrown away and never saved. |
+| 🔄 **Catch-up sync** | Devices that were offline receive the messages and files they missed when they reconnect. |
+| 🙈 **Private vault** | On Android, vault files are hidden from the gallery and other media apps. |
+| 🌐 **Browser access** | Any device on the LAN can use the companion web page after logging in with the key. |
 
-SanDen-Windows/         # Visual Studio / .NET 10 WPF Desktop project
-├── SanDen.Windows.sln
-├── Publish-Portable.bat
-└── SanDen.Desktop/     # Models, MeshStoreService, ContinuityHubService, XAML UI
+## ⬇️ Download
+
+Get the latest files from the **[Releases page](../../releases/latest)**:
+
+| File | Platform |
+|---|---|
+| `SanDen-v2.1.0-release.apk` | Android 8.0 or newer |
+| `SanDen-Desktop.exe` | Windows 10/11 64-bit. Portable, nothing to install. |
+
+Everyone downloads the same files. **No password is built in.** Each device makes its own key the first time it starts.
+
+## 🚀 Quick start
+
+1. **Install** the APK on your phone and run `SanDen-Desktop.exe` on your PC.
+   Allow *All files access* on the phone. Allow *Private networks* in the Windows Firewall prompt.
+2. **PC:** open **Devices → Pairing key → Show QR code for phone**.
+3. **Phone:** tap **Scan QR → Scan pairing QR code**, point the camera at the PC screen, then tap **Pair**.
+4. Done. Chat, clipboard and files now sync between the two devices.
+
+```
+  PC (key A)  ── shows QR ──▶  Phone scans → now uses key A
+       ◀──── "prove you know key A" (both ways) ────▶
+       ◀════════ chats & files sync ════════▶
 ```
 
----
+The full step-by-step guide, with troubleshooting, is in **[docs/WORKFLOW.md](docs/WORKFLOW.md)** ([PDF](docs/WORKFLOW.pdf)).
 
-## Getting Started
+## 🛠️ Build from source
 
-### 1. Android App (Android Studio)
-1. Install **Android Studio** (Ladybug 2024.2.1+ or newer, JDK 17/21 bundled).
-2. Extract/clone the repository and open the **`SanDen/`** folder in **Android Studio**.
-3. Android Studio reads `gradle/wrapper/gradle-wrapper.properties` automatically, downloads Gradle 8.9 and dependencies, and creates `local.properties` with your local SDK path.
-4. Connect an Android 8.0+ (`API 26+`) device or start an emulator and click **Run** (or `./gradlew :app:assembleDebug`).
+```
+SanDen/            Android Studio project (Kotlin, Jetpack Compose, Hilt, Room, Media3)
+SanDen-Windows/    Visual Studio solution (.NET 10, WPF)
+docs/              User guide and security changelog
+```
 
-### 2. Windows Desktop App (Visual Studio / .NET 10 SDK)
-1. Install **.NET 10 SDK** (or **Visual Studio 2022/2026** with the *.NET desktop development* workload).
-2. Open **`SanDen-Windows/SanDen.Windows.sln`** in Visual Studio and press **F5**, **or** run **`SanDen-Windows/Publish-Portable.bat`** to generate a self-contained single-file `SanDen-Desktop.exe` inside `SanDen-Windows/Publish/`.
+### 🤖 Android app
+**Needs:** Android Studio (Ladybug 2024.2 or newer, with its bundled JDK 17/21).
 
----
+1. Open **Android Studio → File → Open** and select the **`SanDen`** folder. Open that folder, not the repo root.
+2. Wait for **Gradle sync**. Android Studio downloads Gradle 8.9 and all libraries, and creates `local.properties` with your SDK path.
+3. Plug in a phone with USB debugging on, or start an emulator. Press **▶ Run**.
 
-## Author & License
-Developed by **SanStudio** ([sanstudio-hub.github.io/in](https://sanstudio-hub.github.io/in/)).  
-Released under the **MIT License** — see [LICENSE](LICENSE).
+From the command line:
+```bash
+cd SanDen
+./gradlew assembleDebug          # debug APK -> app/build/outputs/apk/debug/
+./gradlew testDebugUnitTest      # unit tests
+./gradlew assembleRelease        # release APK; unsigned unless you add your own keystore
+```
+
+To produce a **signed release APK**, use your own keystore. Copy [`local.properties.example`](local.properties.example) into `SanDen/local.properties` and fill it in, or set the `SANDEN_KEYSTORE_FILE`, `SANDEN_KEYSTORE_PASSWORD`, `SANDEN_KEY_ALIAS` and `SANDEN_KEY_PASSWORD` environment variables. Never commit a keystore or its passwords.
+
+### 🪟 Windows app
+**Needs:** the [.NET 10 SDK](https://dotnet.microsoft.com/download), or Visual Studio 2022/2026 with the *.NET desktop development* workload.
+
+- **Visual Studio:** open `SanDen-Windows/SanDen.Windows.sln` and press **F5**. NuGet packages restore automatically.
+- **Portable exe:** double-click `SanDen-Windows/Publish-Portable.bat`. This creates `SanDen-Windows/Publish/SanDen-Desktop.exe`.
+
+From the command line:
+```powershell
+cd SanDen-Windows
+dotnet run --project SanDen.Desktop
+```
+
+## 🔐 Security in short
+
+- Every request between devices is signed with **HMAC-SHA256** using the pairing key. Each side also has to prove it knows the key before it is trusted. Replayed and wrongly-timed requests are rejected.
+- Devices with a different key are ignored. People on the same office Wi-Fi do not see each other.
+- Received program files (`.exe`, `.bat`, `.ps1`, …) are never opened automatically. On Windows, received files are marked as downloaded from another computer.
+- **Limitation:** file and chat content is authenticated but **not encrypted** on the network. Use networks you trust.
+
+Details: [SECURITY.md](SECURITY.md) · [docs/SECURITY_CHANGELOG.md](docs/SECURITY_CHANGELOG.md)
+
+## 📄 License
+
+[MIT](LICENSE) © SanStudio. See [sanstudio-hub.github.io/in](https://sanstudio-hub.github.io/in/).
